@@ -146,11 +146,8 @@ describe("dev-mcp", () => {
     const page = await fetch(`${base}/authorize?${form(params)}`);
     assert.equal(page.status, 200);
     assert.match(await page.text(), /name="passphrase"/);
-    // Browsers apply form-action to the redirect after the POST: the callback origin must be allowed.
-    assert.equal(
-      /form-action ([^;]+);/.exec(page.headers.get("content-security-policy"))?.[1],
-      `${new URL(base).origin} http://localhost:53682`,
-    );
+    // No form-action: it would block the redirect chain after the POST.
+    assert.doesNotMatch(page.headers.get("content-security-policy") ?? "", /form-action/);
 
     // 2b. wrong passphrase is refused
     const wrong = await fetch(`${base}/authorize`, {
