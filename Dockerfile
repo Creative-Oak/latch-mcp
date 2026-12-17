@@ -1,0 +1,61 @@
+# syntax=docker/dockerfile:1
+
+# ---------- base: Ubuntu 24.04 + developer tooling + Node.js 22 LTS ----------
+FROM ubuntu:24.04 AS base
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      sudo git curl ca-certificates gnupg ripgrep fd-find jq build-essential openssh-client tini \
+ && ln -s "$(command -v fdfind)" /usr/local/bin/fd \
+ && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+ && apt-get install -y --no-install-recommends nodejs \
+ && rm -rf /var/lib/apt/lists/*
+
+# ---------- build: compile TypeScript, keep production deps only ----------
+FROM base AS build
+WORKDIR /opt/dev-mcp
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY tsconfig.json ./
+COPY src ./src
+RUN npm run build && npm prune --omit=dev
+
+# ---------- runtime ----------
+FROM base
+
+# Ubuntu 24.04 ships a default "ubuntu" user with UID 1000; give that UID to devagent instead.
+RUN userdel -r ubuntu 2>/dev/null || true \
+ && useradd --create-home --home-dir /home/devagent --shell /bin/bash --uid 1000 devagent \
+ && echo "devagent ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/devagent \
+ && chmod 0440 /etc/sudoers.d/devagent \
+ && mkdir -p /home/devagent/workspace /home/devagent/.cache /home/devagent/.dev-mcp \
+ && chown -R devagent:devagent /home/devagent
+
+# Shared caches, so git worktrees do not each build their own copy.
+ENV CARGO_TARGET_DIR=/home/devagent/.cache/cargo-target \
+    GOCACHE=/home/devagent/.cache/go-build \
+    npm_config_cache=/home/devagent/.cache/npm \
+    WORKSPACE_DIR=/home/devagent/workspace \
+    STATE_DIR=/home/devagent/.dev-mcp \
+    PORT=8787
+
+WORKDIR /opt/dev-mcp
+COPY --from=build --chown=root:root /opt/dev-mcp/dist ./dist
+COPY --from=build --chown=root:root /opt/dev-mcp/node_modules ./node_modules
+COPY --chown=root:root package.json ./
+COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/dev-mcp-entrypoint
+
+USER devagent
+WORKDIR /home/devagent/workspace
+EXPOSE 8787
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD curl -fsS "http://127.0.0.1:${PORT:-8787}/health" || exit 1
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/dev-mcp-entrypoint"]
+# NODE_ENV is set for the server only: commands run by the agent must not inherit it (npm would skip devDependencies).
+CMD ["env", "NODE_ENV=production", "node", "/opt/dev-mcp/dist/index.js"]
