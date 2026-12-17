@@ -57,6 +57,9 @@ The server runs the SDK's `StreamableHTTPServerTransport` in **stateless** mode 
 | `HOST` | no | Default `0.0.0.0`. |
 | `WORKSPACE_DIR` | no | Default `/home/devagent/workspace`. |
 | `STATE_DIR` | no | Default `/home/devagent/.dev-mcp`. |
+| `FORGEJO_URL` | no | Forgejo or Gitea base URL, e.g. `https://git.example.com`. With `FORGEJO_TOKEN`, git over HTTPS to that host uses the token. |
+| `FORGEJO_TOKEN` | no | Forgejo access token. Commands see it as `$FORGEJO_TOKEN` (also for API calls); it is not written to disk. |
+| `FORGEJO_USER` | no | Username sent with the token. Default `git`; Forgejo takes the user from the token. |
 
 Generate secrets:
 
