@@ -10,11 +10,7 @@
   A self-hosted <a href="https://modelcontextprotocol.io">MCP</a> server for working on code in a Docker container.
 </p>
 
-Latch gives your coding agent a Linux workspace on your own server. Clone a repo once, connect Gemini, and ask it to trace a bug, make a change, or run the tests. Your files stay there when you close the chat.
-
-Here’s a first request to try with a repo you’ve already cloned.
-
-> Find where we handle expired tokens. Show me which tests cover that code, then run them and report any failures. Leave the files alone.
+Latch gives your coding agent a Linux workspace on your own server. Clone a repo once, connect an LLM app like Gemini, and ask it to trace bugs, make changes, or run tests. Your files stay when you close the chat.
 
 Latch has [21 tools](docs/tools.md). Your agent can look up a function by name, follow references across files, preview a patch, or check on a long build without keeping a request open.
 
