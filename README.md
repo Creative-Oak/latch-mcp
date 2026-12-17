@@ -10,21 +10,21 @@
   A stateless Streamable HTTP <a href="https://modelcontextprotocol.io">MCP</a> server giving remote clients developer access inside an isolated Ubuntu 24.04 container, protected by OAuth 2.1 (PKCE).
 </p>
 
-Connect cloud or desktop MCP clients (such as Gemini, Claude, or custom agents) to your own containerized Linux workspace to read, search, edit code, and run shell commands — with no external identity provider or sticky session infrastructure required.
+Connect cloud or desktop MCP clients (such as Gemini, Claude, or custom agents) to your own containerized Linux workspace to orient on repos, read and search files in batches, apply atomic multi-file edits with verification, and run shell commands — with no external identity provider or sticky session infrastructure required.
 
 > [!WARNING]
 > **Security model:** Anyone who obtains a valid OAuth token can execute arbitrary commands as `devagent` with passwordless `sudo` inside the container.
-> - Use a strong, high-entropy `ADMIN_PASSPHRASE` and keep `JWT_SECRET` private.
-> - Always serve `latch-mcp` behind HTTPS.
-> - Never mount sensitive host directories or the Docker socket into the container unless you explicitly trust the agent with them.
+> - Use a strong `ADMIN_PASSPHRASE`, keep `JWT_SECRET` private, and enable `ADMIN_TOTP_SECRET` (TOTP MFA).
+> - Lock down `OAUTH_ALLOWED_REDIRECT_HOSTS` (and set `OAUTH_DISABLE_REGISTRATION=true` once your client is connected).
+> - Always serve `latch-mcp` behind HTTPS, and never mount sensitive host directories or the Docker socket into the container unless you explicitly trust the agent with them.
 
 ## Features
 
-- **Eight round-trip-optimized developer tools:** `inspect_workspace`, `batch_read`, `edit_files` (with optional `verify`), `run_shell`, `read_file`, `write_file`, `edit_file`, and `search_workspace`.
-- **Built-in OAuth 2.1 (PKCE S256):** Implements RFC 9728 protected resource metadata, RFC 8414 authorization server metadata, and RFC 7591 dynamic client registration — plus optional static client credentials.
-- **Stateless Streamable HTTP transport:** Every `POST /mcp` request is handled independently without session state, so container restarts and network drops never leave clients with dead sessions.
+- **Eight round-trip-optimized developer tools:** `inspect_workspace`, `batch_read`, `edit_files` (with optional `verify`), `run_shell`, `read_file`, `write_file`, `edit_file`, and `search_workspace` — designed to minimize LLM turns and serialized MCP round-trips.
+- **Hardened OAuth 2.1 (PKCE S256):** Implements RFC 9728 protected resource metadata, RFC 8414 authorization server metadata, RFC 7591 dynamic client registration, and RFC 7009 token/client revocation — with optional TOTP MFA, redirect host allowlisting, registration lock-down, rate limiting, and static client credentials.
+- **Stateless & fast Streamable HTTP transport:** Handles each `POST /mcp` independently with Brotli/gzip compression (for responses ≥ 1 KB), tuned keep-alive timeouts, HSTS on HTTPS, and structured JSON audit/timing logs. Container restarts never leave clients with dead sessions.
 - **Ready-to-use Ubuntu 24.04 sandbox:** Preinstalled with Node.js 22 LTS, `git`, GitHub CLI (`gh`), `ripgrep`, `fd`, `jq`, `curl`, `build-essential`, `openssh-client`, and `tini`. Server secrets are automatically stripped from tool subprocess environments.
-- **GitHub & Forgejo/Gitea integration:** Pass `GITHUB_TOKEN` (or `GH_TOKEN`) or `FORGEJO_URL` + `FORGEJO_TOKEN` to authenticate `git` over HTTPS and `gh` without writing credentials to disk — or drop SSH keys in `/home/devagent/.ssh`.
+- **GitHub & Forgejo/Gitea integration:** Pass `GITHUB_TOKEN` (or `GH_TOKEN`) or `FORGEJO_URL` + `FORGEJO_TOKEN` to authenticate `git` over HTTPS and `gh` without writing credentials to disk — or store SSH keys in `/home/devagent/.ssh`.
 
 ## Quick Start
 
@@ -53,7 +53,7 @@ docker run -d --name latch-mcp \
 
 ### 3. Put behind HTTPS and verify
 
-Terminate TLS in front of port `8787` using your reverse proxy (Caddy, Traefik, Nginx, Cloudflare Tunnel, etc.). The Express app trusts one proxy hop by default (`TRUST_PROXY=1`, set `TRUST_PROXY=2` if routing Cloudflare → Traefik → `latch-mcp`) for client IP rate limiting.
+Terminate TLS in front of port `8787` using your reverse proxy (Caddy, Traefik, Nginx, Cloudflare, etc.). Set `TRUST_PROXY` to match your proxy hops (`1` for Traefik/Coolify, `2` for Cloudflare → Traefik) so rate limiting and audit logs see real client IPs.
 
 Confirm the server is healthy:
 
@@ -61,6 +61,32 @@ Confirm the server is healthy:
 curl https://latch-mcp.yourdomain.com/health
 # {"status":"ok"}
 ```
+
+## Production Hardening
+
+Before exposing `latch-mcp` on the public internet, enable these built-in protections:
+
+1. **Restrict redirect hosts (`OAUTH_ALLOWED_REDIRECT_HOSTS`):**
+   Allow only the redirect hostnames your MCP client actually uses (for example, Gemini Cloud uses `oauth-redirect.googleusercontent.com,oauth-redirect-sandbox.googleusercontent.com,oauth-redirect-test.googleusercontent.com`).
+2. **Enable 6-digit TOTP MFA (`ADMIN_TOTP_SECRET`):**
+   Generate a Base32 secret and add it to your authenticator app (Time-based, 6 digits, 30 s, SHA-1):
+   ```sh
+   python3 -c 'import base64, os; print(base64.b32encode(os.urandom(20)).decode().rstrip("="))'
+   ```
+   Or import via URI: `otpauth://totp/latch-mcp:admin?secret=YOUR_SECRET&issuer=latch-mcp`.
+3. **Disable open registration once connected (`OAUTH_DISABLE_REGISTRATION=true`):**
+   After your MCP client completes its initial OAuth registration, flip `OAUTH_DISABLE_REGISTRATION=true` and redeploy so `POST /register` returns `403` to everyone.
+4. **Restrict CORS (`CORS_ALLOWED_ORIGINS`):**
+   Set `CORS_ALLOWED_ORIGINS` to explicit origins if you don't need wildcard `*` (server-to-server clients like Gemini Cloud don't need CORS).
+5. **Shield your origin behind Cloudflare + Cloud Firewall (optional):**
+   Proxy the domain through Cloudflare (**Full (strict)** SSL), firewall ports `80`/`443` on your VPS strictly to [Cloudflare's IP ranges](https://www.cloudflare.com/ips/), restrict SSH (`:22`) to your IP or Tailscale, and set `TRUST_PROXY=2` and `TRUST_CF_CONNECTING_IP=true`.
+6. **Revoke a compromised client immediately (`POST /revoke`):**
+   ```sh
+   curl -X POST https://latch-mcp.yourdomain.com/revoke \
+     -H "Content-Type: application/json" \
+     -d '{"passphrase":"YOUR_PASSPHRASE","totp":"123456","client_id":"CLIENT_ID"}'
+   ```
+   This deletes the client and immediately invalidates all of its access and refresh tokens on the next `/mcp` call.
 
 ## Connecting an MCP Client
 
@@ -70,11 +96,23 @@ Configure your remote MCP client with:
 - **Transport:** Streamable HTTP
 - **Authentication:** OAuth 2.1
 
-When the client connects, it receives a `401` challenge pointing to `/.well-known/oauth-protected-resource`, discovers the OAuth endpoints automatically, registers itself via `POST /register`, and opens the `/authorize` consent page in your browser. Verify the client name and redirect host shown on the page, then enter your `ADMIN_PASSPHRASE`.
+When the client connects, it receives a `401` challenge pointing to `/.well-known/oauth-protected-resource`, discovers the OAuth endpoints automatically, registers itself via `POST /register`, and opens the `/authorize` consent page in your browser. Verify the client name and redirect host shown on the page, then enter your `ADMIN_PASSPHRASE` (and 6-digit TOTP code if configured).
 
 ### Using a pre-configured (static) OAuth client
 
-If your MCP client requires a fixed client ID instead of dynamic registration, set `OAUTH_CLIENT_ID`, `OAUTH_REDIRECT_URIS`, and optionally `OAUTH_CLIENT_SECRET` in your environment, then supply those same values to the client.
+If your MCP client requires a fixed client ID instead of dynamic registration, set `OAUTH_CLIENT_ID`, `OAUTH_REDIRECT_URIS`, and optionally `OAUTH_CLIENT_SECRET` (along with `OAUTH_DISABLE_REGISTRATION=true`), then supply those same values to the client.
+
+### Tip: getting the fastest results from cloud clients (e.g. Gemini)
+
+Cloud MCP clients incur network + LLM round-trip latency on every tool call (and some enforce a per-turn tool-call cap). Adding a short instruction to your client's Gem / system prompt dramatically speeds up multi-file work:
+
+```text
+When using latch-mcp, conserve tool calls:
+1. Start unfamiliar repos with one `inspect_workspace` call.
+2. Combine multiple file reads, listings, and greps into a single `batch_read` call.
+3. Apply multi-file edits and run tests/builds in a single `edit_files` call using `verify`.
+4. Chain related shell commands with `&&` in one `run_shell` call.
+```
 
 ## Deploying on Coolify
 
@@ -83,9 +121,9 @@ If your MCP client requires a fixed client ID instead of dynamic registration, s
 1. Push this repository to a Git provider accessible from Coolify.
 2. Select **+ New → Application**, choose the repository, and set **Build Pack** to **Dockerfile**.
 3. Under **General**, set **Domains** to `https://latch-mcp.yourdomain.com` and **Ports Exposes** to `8787`.
-4. Under **Environment Variables**, add `PUBLIC_BASE_URL` (matching your domain), `ADMIN_PASSPHRASE`, and `JWT_SECRET`. Mark both secrets as secret.
+4. Under **Environment Variables**, add `PUBLIC_BASE_URL`, `ADMIN_PASSPHRASE`, and `JWT_SECRET` (plus recommended hardening vars like `OAUTH_ALLOWED_REDIRECT_HOSTS`, `ADMIN_TOTP_SECRET`, `CORS_ALLOWED_ORIGINS`, and `TRUST_PROXY=2` + `TRUST_CF_CONNECTING_IP=true` if behind Cloudflare). Mark secrets as secret.
 5. Under **Persistent Storage**, attach volumes (see [Persistent Storage](#persistent-storage)).
-6. Click **Deploy** and verify `https://latch-mcp.yourdomain.com/health`.
+6. Click **Deploy**, verify `https://latch-mcp.yourdomain.com/health`, connect your client, and then optionally set `OAUTH_DISABLE_REGISTRATION=true` and redeploy.
 
 ## Persistent Storage
 
@@ -131,7 +169,7 @@ Server-only environment variables (`ADMIN_PASSPHRASE`, `ADMIN_TOTP_SECRET`, `JWT
 | `JWT_SECRET` | Yes | — | HS256 signing key for access and refresh tokens (minimum 32 characters). Rotating this value revokes all active tokens. |
 | `OAUTH_ALLOWED_REDIRECT_HOSTS` | No | — | Optional comma-separated host allowlist for `/register` and `/authorize` (exact hosts or `*.domain.com` wildcards, e.g. `oauth-redirect.googleusercontent.com,claude.ai,localhost`). Strongly recommended in production. |
 | `OAUTH_DISABLE_REGISTRATION` | No | `false` | Set to `true` to disable `POST /register` (and omit `registration_endpoint` from metadata) once your client is registered or when using `OAUTH_CLIENT_ID`. |
-| `CORS_ALLOWED_ORIGINS` | No | `*` | Optional comma-separated origin allowlist for CORS headers. |
+| `CORS_ALLOWED_ORIGINS` | No | `*` | Optional comma-separated origin allowlist for CORS headers (adds `Vary: Origin` and drops `*`). |
 | `TRUST_PROXY` | No | `1` | Number of reverse-proxy hops (`0`–`10`) trusted for `req.ip` rate limiting and audit logs (e.g. `1` for Traefik/Coolify, `2` for Cloudflare → Traefik). |
 | `TRUST_CF_CONNECTING_IP` | No | `false` | Set to `true` **only** when your firewall restricts ports 80/443 strictly to Cloudflare IPs; reads `CF-Connecting-IP` for accurate per-IP rate limiting and audit logs behind Cloudflare. |
 | `OAUTH_CLIENT_ID` | No | — | Pre-configured OAuth client ID (in addition to or instead of dynamic registration). |
@@ -151,9 +189,9 @@ Server-only environment variables (`ADMIN_PASSPHRASE`, `ADMIN_TOTP_SECRET`, `JWT
 
 ## Using GitHub (and Forgejo / Gitea)
 
-`latch-mcp` supports three ways to work with GitHub repositories inside the container:
+`latch-mcp` supports three ways to work with Git repositories inside the container:
 
-1. **Fine-grained Personal Access Token (recommended for HTTPS + `gh` CLI):**
+1. **GitHub Fine-grained Personal Access Token (recommended for HTTPS + `gh` CLI):**
    Set `GITHUB_TOKEN` (or `GH_TOKEN`) as a secret environment variable, optionally along with `GIT_USER_NAME` and `GIT_USER_EMAIL`.
    - On startup, the entrypoint configures an environment-backed `git` credential helper for `https://github.com` (or `GITHUB_HOST` for GitHub Enterprise) — **the token is never written to `~/.gitconfig` or disk**.
    - The preinstalled GitHub CLI (`gh`) reads `GITHUB_TOKEN` / `GH_TOKEN` automatically, so the agent can run `gh repo clone`, `gh pr create`, `gh pr checks`, `gh issue list`, and `gh api` immediately.
@@ -183,9 +221,12 @@ Server-only environment variables (`ADMIN_PASSPHRASE`, `ADMIN_TOTP_SECRET`, `JWT
 
 - **PKCE:** Only `S256` is accepted (`code_verifier` must be 43–128 characters).
 - **Redirect URIs:** Must use `https://`, or `http://` on loopback (`localhost`, `127.0.0.1`, `[::1]`, any port, per RFC 8252). When `OAUTH_ALLOWED_REDIRECT_HOSTS` is set, only matching hosts/wildcards are accepted at registration and authorization. Unknown clients or unregistered redirect URIs render an error page and never redirect.
+- **Transport headers:** Emits `Strict-Transport-Security: max-age=31536000; includeSubDomains` whenever `PUBLIC_BASE_URL` uses `https://`, and strict CSP / `X-Frame-Options: DENY` / `Referrer-Policy: no-referrer` headers on `/authorize`.
+- **Uniform auth errors:** `/token` returns uniform `invalid_client` errors so callers cannot enumerate valid `client_id`s.
 - **Tokens:** Access tokens expire after **1 hour**; refresh tokens expire after **30 days** and rotate on every use (with a 30-second replay grace window for retried requests).
 - **Revocation:** Revoke a single token or an entire client immediately via `POST /revoke` (every `/mcp` request verifies the client is still active and the token JTI is not revoked), or rotate `JWT_SECRET` and restart to invalidate all tokens globally.
 - **Rate limits:** Failed logins/admin revocations are capped at 10 per IP and 50 globally per 15 minutes. `GET /authorize` requests are capped at 60 per IP and 300 globally per 15 minutes. Failed `/token` attempts are capped at 30 per IP and 150 globally per 15 minutes. Dynamic registrations are capped at 20 per IP and 200 globally per hour (maximum 200 stored dynamic clients).
+- **Audit & timing logs:** Every OAuth event and `/mcp` tool call logs a single structured JSON line with `client_id`, `ip`, `method`, `tool`, latency (`ms` and `handler_ms`), and payload sizes (`bytes`, `wire_bytes`, `encoding`) — never logging secrets, tokens, or file contents.
 
 ## Local Development
 
@@ -194,7 +235,7 @@ Requires **Node.js 22+**, `ripgrep` (`rg`), and `fd` (`fd` or `fdfind`).
 ```sh
 npm install
 npm run build   # Compile TypeScript to dist/
-npm test        # Build and run end-to-end tests in test/verify.test.mjs
+npm test        # Build and run the 19 end-to-end tests in test/verify.test.mjs
 ```
 
 Run the server directly on your machine:
@@ -211,4 +252,3 @@ npm start
 ## License
 
 [MIT](LICENSE) © Creative Oak ApS
-
