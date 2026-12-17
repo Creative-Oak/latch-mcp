@@ -5,6 +5,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { Config } from "./config.js";
 import { applyCorsHeaders, clientIp, createOAuth } from "./oauth.js";
+import { createIntelligenceRegistrar } from "./intelligence.js";
+import type { ProcessManager } from "./processes.js";
 import { createToolRegistrar } from "./tools.js";
 
 export const SERVER_NAME = "latch-mcp";
@@ -72,7 +74,7 @@ function toWebRequest(req: ExpressRequest, baseUrl: string): Request {
   return new Request(`${baseUrl}${req.originalUrl}`, { method: req.method, headers });
 }
 
-export function createApp(config: Config): express.Express {
+export function createApp(config: Config, processManager?: ProcessManager): express.Express {
   const app = express();
   app.disable("x-powered-by");
   app.set("trust proxy", config.trustProxy);
@@ -84,15 +86,18 @@ export function createApp(config: Config): express.Express {
     });
   }
 
-  const attachTools = createToolRegistrar({ workspaceDir: config.workspaceDir });
+  const intelligence = createIntelligenceRegistrar({ workspaceDir: config.workspaceDir });
+  app.locals.disposeIntelligence = intelligence.dispose;
+  const attachTools = createToolRegistrar({ workspaceDir: config.workspaceDir, processManager, intelligence });
   const serverInfo = { name: SERVER_NAME, version: SERVER_VERSION };
   const serverOptions = {
     instructions:
       `Developer tools inside an isolated Ubuntu container. The user is devagent with passwordless sudo. ` +
       `The default working directory is ${config.workspaceDir}. ` +
-      `Minimize tool calls and turns: start unfamiliar repos with inspect_workspace, combine multiple reads/searches with batch_read, ` +
+      `Minimize tool calls and turns: use discover_workspaces to locate repos, inspect_workspace for orientation, git_overview and git_diff for changes, ` +
+      `list_symbols and read_symbol for targeted reads, combine multiple reads/searches with batch_read, ` +
       `apply multi-file/multi-hunk changes (plus tests via verify) with edit_files, use context_lines on search_workspace grep, ` +
-      `and chain related shell commands with && in run_shell.`,
+      `chain short shell commands with && in run_shell, and use start_process for long jobs.`,
   };
 
   app.get("/health", (_req, res) => {

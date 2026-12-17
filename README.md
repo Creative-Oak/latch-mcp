@@ -10,7 +10,7 @@
   A stateless Streamable HTTP <a href="https://modelcontextprotocol.io">MCP</a> server giving remote clients developer access inside an isolated Ubuntu 24.04 container, protected by OAuth 2.1 (PKCE).
 </p>
 
-Connect cloud or desktop MCP clients (such as Gemini, Claude, or custom agents) to your own containerized Linux workspace to orient on repos, read and search files in batches, apply atomic multi-file edits with verification, and run shell commands — with no external identity provider or sticky session infrastructure required.
+Connect cloud or desktop MCP clients (such as Gemini, Claude, or custom agents) to your own containerized Linux workspace to orient on repos, read and search files in batches, apply multi-file edits with verification, and run shell commands — with no external identity provider or sticky session infrastructure required.
 
 > [!WARNING]
 > **Security model:** Anyone who obtains a valid OAuth token can execute arbitrary commands as `devagent` with passwordless `sudo` inside the container.
@@ -22,7 +22,7 @@ Connect cloud or desktop MCP clients (such as Gemini, Claude, or custom agents) 
 
 ## Features
 
-- **Eight round-trip-optimized developer tools:** `inspect_workspace`, `batch_read`, `edit_files` (with optional `verify`), `run_shell`, `read_file`, `write_file`, `edit_file`, and `search_workspace` — designed to minimize LLM turns and serialized MCP round-trips.
+- **Developer tools:** Discover repositories, navigate symbols, inspect Git changes, batch reads and edits, verify changes and run background jobs. Tools return text for chat clients and structured results for automation.
 - **Hardened OAuth 2.1 (PKCE S256):** Implements RFC 9728 protected resource metadata, RFC 8414 authorization server metadata, RFC 7591 dynamic client registration, and RFC 7009 token/client revocation — with optional TOTP MFA, redirect host allowlisting, registration lock-down, rate limiting, and static client credentials.
 - **Stateless & fast Streamable HTTP transport:** Handles each `POST /mcp` independently with Brotli/gzip compression (for responses ≥ 1 KB), tuned keep-alive timeouts, HSTS on HTTPS, and structured JSON audit/timing logs. Container restarts never leave clients with dead sessions.
 - **Ready-to-use Ubuntu 24.04 sandbox:** Preinstalled with Node.js 22 LTS, `git`, GitHub CLI (`gh`), `ripgrep`, `fd`, `jq`, `curl`, `build-essential`, `openssh-client`, and `tini`. Server secrets are automatically stripped from tool subprocess environments.
@@ -202,16 +202,31 @@ All relative paths resolve against `WORKSPACE_DIR` (default `/home/devagent/work
 
 | Tool | Parameters | Behavior |
 | --- | --- | --- |
+| `discover_workspaces` | `path?`, `max_depth?`, `max_workspaces?`, `include_git?` | Finds repositories and package roots, identifies package managers and lists project commands without running them. |
+| `git_overview` | `path?`, `max_commits?`, `max_files?`, `include_remotes?` | Shows branch, upstream, changed files, recent commits, stash and operations in progress. |
+| `git_diff` | `path?`, `scope?`, `base_ref?`, `head_ref?`, `paths?`, `context_lines?`, `name_only?`, `offset?`, `limit?`, `max_bytes?`, `patch_offset?` | Select unstaged, staged or all tracked changes, or compare refs. Continue with `next_offset` for files and `next_patch_offset` within large patches. |
+| `list_symbols` | `path`, `query?`, `kinds?`, `exported_only?`, `include_children?`, `max_depth?`, `limit?` | Lists declarations in a file or directory using Tree-sitter. |
+| `read_symbol` | `path`, `symbol`, `kind?`, `occurrence?`, `include_docs?`, `context_lines?`, `max_bytes?` | Reads a named declaration such as `ClassName.method` with numbered lines. |
+| `find_definition` | `path?`, `line?`, `column?`, `symbol?`, `include_external?`, `include_declaration_preview?`, `limit?` | Locates definitions by name or source position. |
+| `find_references` | `path?`, `line?`, `column?`, `symbol?`, `include_declarations?`, `limit?` | Finds uses and reports whether matches are semantic or syntactic. |
+| `get_diagnostics` | `path?`, `severity?`, `include_suggestions?`, `max_depth?`, `limit?` | Reports syntax errors and, where enabled, TypeScript type errors. |
 | `inspect_workspace` | `path?`, `max_depth?` | Single-call repo orientation: returns git branch/status/recent commits, bounded file tree (default depth 2), and key manifests/instructions (`AGENTS.md`, `CLAUDE.md`, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile`) under a ~32 KB budget. |
 | `batch_read` | `operations` | Runs 1–25 read-only operations (`read`, `files`, `grep`) concurrently in a single tool call, preserving order under a ~128 KB aggregate budget with per-item inline errors. |
-| `edit_files` | `edits`, `verify?` | Applies 1–50 exact edits across one or more files atomically (validated in memory first; zero files modified on any failure). Optionally runs a `verify` shell command after writing and returns both results in one turn. |
+| `edit_files` | `edits`, `expected_hashes?`, `dry_run?`, `return_diff?`, `verify?`, `rollback_on_failure?` | Validates 1–50 edits before writing. Use `dry_run` with `return_diff` to preview without running verification. On write failure, attempts to restore earlier writes. Failed verification keeps changes by default. Rollback restores edited files only and reports conflicts if their contents changed during verification. |
+| `undo_edit` | `edit_id?`, `path?`, `dry_run?`, `return_diff?`, `force?` | Restores an entire edit batch. A path selects the latest batch touching that file. Later changes block undo unless forced. History is shared across clients, held in memory (50 entries or 16 MiB), and lost on restart. |
+| `start_process` | `command`, `cwd?`, `name?`, `timeout_ms?` | Runs a noninteractive background job. Returns a process ID. Up to 8 simultaneous jobs, 30 minutes by default, 4 hours maximum. |
+| `list_processes` | `status?` | Lists running and finished jobs shared across clients on this server. Keeps up to 32 jobs, expiring finished jobs after 15 minutes. Restarting clears jobs and logs. |
+| `read_process` | `process_id`, `cursor?`, `max_bytes?`, `stream?`, `wait_ms?` | Keep a separate `next_cursor` for each stream. Wait up to 30 seconds for output. Each job retains the latest 512 KiB across both streams and reports skipped bytes. |
+| `stop_process` | `process_id`, `force?`, `grace_ms?`, `remove?` | Stops the process group, escalating to SIGKILL after 2 seconds by default. Set `remove` to discard the log. |
 | `run_shell` | `command`, `cwd?`, `timeout_ms?` | Executes `/bin/bash -c "<command>"` as `devagent` (passwordless `sudo` available). Default timeout 60 s, max 90 s (stays below Cloudflare's 100 s proxy timeout). Returns `exit_code` and non-empty `stdout`/`stderr` truncated to ~32 KB (head and tail preserved). Kills the full process group (including `sudo` children) on timeout. |
-| `read_file` | `path`, `start_line?`, `end_line?` | Reads a UTF-8 text file with 1-based line numbers. Rejects binary files. Output is capped at ~64 KB and includes the next `start_line` to continue reading. |
+| `read_file` | `path`, `start_line?`, `end_line?` | Reads a UTF-8 text file with 1-based line numbers. Returns a full-file SHA-256 for use as `expected_hash` in either edit tool. Rejects binary files. Output is capped at ~64 KB and includes the next `start_line` to continue reading. |
 | `write_file` | `path`, `content` | Creates parent directories as needed and writes atomically (temporary file + rename), preserving the permissions of existing files. |
-| `edit_file` | `path`, `old_str`, `new_str` | Replaces a single exact occurrence of `old_str`. On mismatch or ambiguity, returns candidate snippets/line previews so clients can self-correct without an extra read turn. |
+| `edit_file` | `path`, `old_str`, `new_str`, `expected_hash?` | Replaces a single exact occurrence of `old_str`. On mismatch or ambiguity, returns candidate snippets/line previews so clients can self-correct without an extra read turn. |
 | `search_workspace` | `mode`, `path?`, `pattern?`, `max_depth?`, `glob?`, `context_lines?` | `mode="files"` lists files using `fd`/`rg` (respects `.gitignore`, skips `.git`, includes hidden files; capped at 1,000 files). `mode="grep"` searches contents with `rg` grouped by filename, optional `context_lines` (0–10), and a 64 KB cap. 30 s timeout. |
 
-Server-only environment variables (`ADMIN_PASSPHRASE`, `ADMIN_TOTP_SECRET`, `JWT_SECRET`, `OAUTH_CLIENT_SECRET`, `NODE_ENV`, `PORT`, and `HOST`) are stripped from processes launched by `run_shell`, `edit_files`, and `search_workspace`.
+Server-only environment variables (`ADMIN_PASSPHRASE`, `ADMIN_TOTP_SECRET`, `JWT_SECRET`, `OAUTH_CLIENT_SECRET`, `NODE_ENV`, `PORT`, and `HOST`) are stripped from processes launched by `start_process`, `run_shell`, `edit_files`, and `search_workspace`.
+
+TypeScript and JavaScript navigation uses the server’s TypeScript 5.9 language service within the active project. For JavaScript type checks, enable `checkJs` or `// @ts-check`. Python, Go, Rust, Java, C/C++, C#, Ruby, PHP, Bash and CSS use Tree-sitter for syntactic matches and syntax diagnostics. Scans are limited to 250 files and 512 KiB per source file. Check `truncated` and narrow the path for large projects.
 
 ## Configuration
 
@@ -391,7 +406,7 @@ Requires **Node.js 22+**, `ripgrep` (`rg`), and `fd` (`fd` or `fdfind`).
 ```sh
 npm install
 npm run build   # Compile TypeScript to dist/
-npm test        # Build and run the end-to-end tests in test/verify.test.mjs
+npm test        # Build and run all test suites
 ```
 
 Run the server directly on your machine:

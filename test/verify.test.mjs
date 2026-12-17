@@ -266,7 +266,7 @@ describe("latch-mcp", () => {
     assert.equal(res.status, 400);
   });
 
-  test("authenticated tools/list returns all 8 tools", async () => {
+  test("authenticated tools/list returns all registered tools", async () => {
     assert.ok(tokens, "OAuth flow must run first");
     const init = await rpc(tokens.access_token, "initialize", {
       protocolVersion: "2025-06-18",
@@ -278,12 +278,25 @@ describe("latch-mcp", () => {
     const names = body.result.tools.map((t) => t.name).sort();
     assert.deepEqual(names, [
       "batch_read",
+      "discover_workspaces",
       "edit_file",
       "edit_files",
+      "find_definition",
+      "find_references",
+      "get_diagnostics",
+      "git_diff",
+      "git_overview",
       "inspect_workspace",
+      "list_processes",
+      "list_symbols",
       "read_file",
+      "read_process",
+      "read_symbol",
       "run_shell",
       "search_workspace",
+      "start_process",
+      "stop_process",
+      "undo_edit",
       "write_file",
     ]);
   });
