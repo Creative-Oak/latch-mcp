@@ -8,6 +8,7 @@ import type { Config } from "./config.js";
 const ACCESS_TOKEN_TTL_S = 60 * 60; // 1 hour
 const REFRESH_TOKEN_TTL_S = 30 * 24 * 60 * 60; // 30 days
 const AUTH_CODE_TTL_MS = 60 * 1000; // 60 seconds
+const REFRESH_REUSE_GRACE_MS = 30 * 1000; // a replayed refresh token gets the same answer for 30 s
 const MAX_DYNAMIC_CLIENTS = 200;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_FAILURES_PER_IP = 10;
@@ -324,18 +325,51 @@ export function createOAuth(config: Config): OAuth {
   const secret = new TextEncoder().encode(config.jwtSecret);
   const clients = new ClientStore(config);
   const codes = new Map<string, AuthCode>();
-  const usedRefreshJtis = new Map<string, number>(); // jti -> expiry (ms)
+  type TokenResponse = Awaited<ReturnType<typeof mintTokens>>;
+  // jti -> expiry (ms); `response` is kept only during the reuse grace window
+  const usedRefreshJtis = new Map<string, { expiresAt: number; reuseUntil: number; response?: Promise<TokenResponse> }>();
   const loginLimiter = new WindowLimiter(LOGIN_MAX_FAILURES_PER_IP, LOGIN_MAX_FAILURES_GLOBAL, LOGIN_WINDOW_MS);
   const registerLimiter = new WindowLimiter(REGISTER_MAX_PER_IP, REGISTER_MAX_GLOBAL, REGISTER_WINDOW_MS);
 
   const sweep = setInterval(() => {
     const now = Date.now();
     for (const [k, v] of codes) if (v.expiresAt <= now) codes.delete(k);
-    for (const [k, exp] of usedRefreshJtis) if (exp <= now) usedRefreshJtis.delete(k);
+    for (const [k, used] of usedRefreshJtis) {
+      if (used.expiresAt <= now) usedRefreshJtis.delete(k);
+      else if (used.reuseUntil <= now) delete used.response;
+    }
   }, 60_000);
   sweep.unref();
 
   const router = express.Router();
+
+  /** One JSON line per OAuth event. Never pass secrets, codes or tokens. */
+  function logEvent(event: string, fields: Record<string, unknown>): void {
+    console.log(JSON.stringify({ at: new Date().toISOString(), oauth: event, ...fields }));
+  }
+
+  // Log every OAuth JSON error (/register, /token, bearer 401 on /mcp): these calls come from the client's servers, not a browser.
+  router.use((req, res, next) => {
+    const json = res.json.bind(res);
+    res.json = (body: unknown) => {
+      const b = body as { error?: unknown; error_description?: unknown } | undefined;
+      if (res.statusCode >= 400 && typeof b?.error === "string") {
+        const reqBody = (req.body ?? {}) as Record<string, unknown>;
+        logEvent("error", {
+          path: req.path,
+          status: res.statusCode,
+          error: b.error,
+          error_description: b.error_description,
+          grant_type: str(reqBody.grant_type) || undefined,
+          client_id: str(reqBody.client_id) || undefined,
+          basic_auth: /^Basic\s/i.test(req.headers.authorization ?? "") || undefined,
+          ip: req.ip,
+        });
+      }
+      return json(body);
+    };
+    next();
+  });
   const formAndJson = [express.urlencoded({ extended: false, limit: "64kb" }), express.json({ limit: "64kb" })];
 
   // CORS for metadata, registration and token endpoints (browser-based MCP clients need it).
@@ -433,6 +467,13 @@ export function createOAuth(config: Config): OAuth {
       response_types: ["code"],
     };
     clients.add(client);
+    logEvent("register", {
+      client_id: client.client_id,
+      client_name: client.client_name,
+      token_endpoint_auth_method: method,
+      grant_types: grantTypes,
+      redirect_hosts: client.redirect_uris.map((u) => new URL(u).host),
+    });
     const { preconfigured: _p, ...publicClient } = client;
     res.status(201).setHeader("Cache-Control", "no-store").json({
       ...publicClient,
@@ -515,6 +556,7 @@ export function createOAuth(config: Config): OAuth {
     try {
       ({ client, redirectUri } = resolveClient(params));
     } catch (err) {
+      logEvent("authorize_rejected", { client_id: params.client_id, reason: (err as Error).message });
       res.status(400).type("html").send(renderErrorPage((err as Error).message));
       return;
     }
@@ -524,6 +566,7 @@ export function createOAuth(config: Config): OAuth {
       validateRequest(params);
     } catch (err) {
       const e = err as OAuthError;
+      logEvent("authorize_error", { client_id: client.client_id, error: e.error, error_description: e.description });
       redirectWith(res, redirectUri, { error: e.error, error_description: e.description, state: params.state }, req.method === "POST" ? 303 : 302);
       return;
     }
@@ -543,12 +586,14 @@ export function createOAuth(config: Config): OAuth {
 
     const ip = req.ip ?? "unknown";
     if (loginLimiter.blocked(ip)) {
+      logEvent("login_rate_limited", { client_id: client.client_id, ip });
       res.status(429).type("html").send(page("Too many failed attempts. Wait 15 minutes and try again."));
       return;
     }
     const passphrase = str((req.body as Record<string, unknown>)?.passphrase);
     if (!safeEqual(passphrase, config.adminPassphrase)) {
       loginLimiter.hit(ip);
+      logEvent("login_failed", { client_id: client.client_id, ip });
       res.status(401).type("html").send(page("Wrong passphrase."));
       return;
     }
@@ -563,6 +608,7 @@ export function createOAuth(config: Config): OAuth {
       scope: SCOPE,
       expiresAt: Date.now() + AUTH_CODE_TTL_MS,
     });
+    logEvent("login_ok", { client_id: client.client_id, redirect_host: new URL(redirectUri).host });
     redirectWith(res, redirectUri, { code, state: params.state }, 303);
   }
 
@@ -662,10 +708,12 @@ export function createOAuth(config: Config): OAuth {
         if (!PKCE_VERIFIER_RE.test(verifier)) throw new OAuthError("invalid_grant", "code_verifier is missing or malformed");
         if (!safeEqual(pkceChallenge(verifier), record.codeChallenge)) throw new OAuthError("invalid_grant", "PKCE verification failed");
         res.json(await mintTokens(client.client_id, record.scope));
+        logEvent("token", { grant_type: grantType, client_id: client.client_id });
         return;
       }
 
-      // refresh_token grant (with rotation: each refresh token is single use)
+      // refresh_token grant with rotation: each refresh token is single use, but a replay inside
+      // REFRESH_REUSE_GRACE_MS gets the same new tokens (parallel or retried refreshes do not log the client out)
       const token = str(body.refresh_token);
       if (!token) throw new OAuthError("invalid_request", "refresh_token is required");
       let payload;
@@ -677,9 +725,17 @@ export function createOAuth(config: Config): OAuth {
       if (payload.typ !== "refresh" || payload.client_id !== client.client_id || !payload.jti) {
         throw new OAuthError("invalid_grant", "Refresh token was not issued to this client");
       }
-      if (usedRefreshJtis.has(payload.jti)) throw new OAuthError("invalid_grant", "Refresh token already used");
-      usedRefreshJtis.set(payload.jti, (payload.exp ?? 0) * 1000);
-      res.json(await mintTokens(client.client_id, str(payload.scope) || SCOPE));
+      const used = usedRefreshJtis.get(payload.jti);
+      if (used) {
+        if (!used.response || used.reuseUntil <= Date.now()) throw new OAuthError("invalid_grant", "Refresh token already used");
+        res.json(await used.response);
+        logEvent("token", { grant_type: grantType, client_id: client.client_id, reused: true });
+        return;
+      }
+      const response = mintTokens(client.client_id, str(payload.scope) || SCOPE);
+      usedRefreshJtis.set(payload.jti, { expiresAt: (payload.exp ?? 0) * 1000, reuseUntil: Date.now() + REFRESH_REUSE_GRACE_MS, response });
+      res.json(await response);
+      logEvent("token", { grant_type: grantType, client_id: client.client_id });
     } catch (err) {
       if (err instanceof OAuthError) {
         if (err.status === 401) res.setHeader("WWW-Authenticate", 'Basic realm="dev-mcp"');

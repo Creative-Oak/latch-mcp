@@ -5,7 +5,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { after, before, describe, test } from "node:test";
+import { after, before, describe, mock, test } from "node:test";
 import { decodeJwt } from "jose";
 import { createApp } from "../dist/app.js";
 import { loadConfig } from "../dist/config.js";
@@ -213,7 +213,7 @@ describe("dev-mcp", () => {
     });
     assert.equal(reuse.status, 400);
 
-    // 4. refresh_token grant rotates; old refresh token is single-use
+    // 4. refresh_token grant rotates; a replay inside the 30 s grace gets the same tokens, later it is refused
     const ref = await fetch(`${base}/token`, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -227,7 +227,19 @@ describe("dev-mcp", () => {
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: form({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: client.client_id }),
     });
-    assert.equal(replay.status, 400);
+    assert.equal(replay.status, 200);
+    assert.deepEqual(await replay.json(), refreshed);
+    mock.timers.enable({ apis: ["Date"], now: Date.now() + 31_000 });
+    try {
+      const late = await fetch(`${base}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: form({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: client.client_id }),
+      });
+      assert.equal(late.status, 400);
+    } finally {
+      mock.timers.reset();
+    }
     tokens = refreshed;
 
     // a refresh token is not accepted as an access token
