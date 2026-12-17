@@ -1,6 +1,14 @@
-# latch-mcp
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/latch-mcp-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/latch-mcp-light.svg" />
+    <img alt="latch-mcp" src="./assets/latch-mcp-light.svg" width="380" />
+  </picture>
+</p>
 
-A self-hosted, Streamable HTTP [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that gives remote AI clients developer access inside an isolated Ubuntu 24.04 container — protected by a built-in single-user OAuth 2.1 (PKCE) server.
+<p align="center">
+  A stateless Streamable HTTP <a href="https://modelcontextprotocol.io">MCP</a> server giving remote clients developer access inside an isolated Ubuntu 24.04 container, protected by OAuth 2.1 (PKCE).
+</p>
 
 Connect cloud or desktop MCP clients (such as Gemini, Claude, or custom agents) to your own containerized Linux workspace to read, search, edit code, and run shell commands — with no external identity provider or sticky session infrastructure required.
 

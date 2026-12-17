@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="latch-mcp logo mark">
+  <title>latch-mcp</title>
+  <defs>
+    <linearGradient id="latch-mcp-mark-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1D121F" />
+      <stop offset="100%" stop-color="#2A182D" />
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="30" fill="url(#latch-mcp-mark-bg)" />
+  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="29.25" fill="none" stroke="#432747" stroke-width="1.5" />
+  <!-- Open-side container jaw -->
+  <path
+    d="M 80 34 H 46 A 14 14 0 0 0 32 48 V 80 A 14 14 0 0 0 46 94 H 80"
+    fill="none"
+    stroke="#FAF7FA"
+    stroke-width="8.5"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Sliding mechanical latch bolt -->
+  <line
+    x1="54"
+    y1="64"
+    x2="86"
+    y2="64"
+    stroke="#E95420"
+    stroke-width="8.5"
+    stroke-linecap="round"
+  />
+  <circle cx="94" cy="64" r="9.5" fill="#E95420" />
+</svg>
