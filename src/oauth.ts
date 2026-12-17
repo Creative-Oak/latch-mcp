@@ -319,6 +319,7 @@ export interface OAuth {
 
 export function createOAuth(config: Config): OAuth {
   const issuer = config.publicBaseUrl;
+  const issuerOrigin = new URL(issuer).origin;
   const resourceUrl = `${issuer}/mcp`;
   const resourceMetadataUrl = `${issuer}/.well-known/oauth-protected-resource`;
   const secret = new TextEncoder().encode(config.jwtSecret);
@@ -490,14 +491,18 @@ export function createOAuth(config: Config): OAuth {
     res.redirect(status, url.toString());
   }
 
-  /** `redirectOrigin`: browsers apply form-action to the redirect after the form POST, so the checked client callback must be allowed. */
+  /**
+   * form-action names our origin explicitly: 'self' matches nothing when the client opens the page with an
+   * opaque origin (e.g. a sandboxed popup). `redirectOrigin`: browsers also apply form-action to the redirect
+   * after the form POST, so the checked client callback must be allowed.
+   */
   function securePageHeaders(res: Response, redirectOrigin?: string): void {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Frame-Options", "DENY");
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader(
       "Content-Security-Policy",
-      `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'${redirectOrigin ? ` ${redirectOrigin}` : ""}; frame-ancestors 'none'; base-uri 'none'`,
+      `default-src 'none'; style-src 'unsafe-inline'; form-action ${issuerOrigin}${redirectOrigin ? ` ${redirectOrigin}` : ""}; frame-ancestors 'none'; base-uri 'none'`,
     );
   }
 
