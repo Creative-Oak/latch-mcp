@@ -10,7 +10,7 @@
   A stateless Streamable HTTP <a href="https://modelcontextprotocol.io">MCP</a> server giving remote clients developer access inside an isolated Ubuntu 24.04 container, protected by OAuth 2.1 (PKCE).
 </p>
 
-Connect cloud or desktop MCP clients (such as Gemini, Claude, or custom agents) to your own containerized Linux workspace to orient on repos, read and search files in batches, apply multi-file edits with verification, and run shell commands — with no external identity provider or sticky session infrastructure required.
+Give Gemini, Claude, or another MCP client a Linux workspace where it can explore repositories, follow a function across files, preview edits, and run tests while you keep working. Latch provides **21 tools** over one OAuth-protected endpoint. You can host it without an external identity provider.
 
 > [!WARNING]
 > **Security model:** Anyone who obtains a valid OAuth token can execute arbitrary commands as `devagent` with passwordless `sudo` inside the container.
@@ -22,7 +22,10 @@ Connect cloud or desktop MCP clients (such as Gemini, Claude, or custom agents) 
 
 ## Features
 
-- **Developer tools:** Discover repositories, navigate symbols, inspect Git changes, batch reads and edits, verify changes and run background jobs. Tools return text for chat clients and structured results for automation.
+- **Repository discovery and Git** — Find projects, inspect branches and working changes, and page through large diffs.
+- **Code navigation** — Read one symbol with its documentation, trace definitions and references, and check diagnostics.
+- **Editing and recovery** — Preview a multi-file change, guard against stale reads with SHA-256, run verification, and undo a batch by ID.
+- **Background jobs** — Start a build or test suite, read new output as it arrives, and stop the process group when needed.
 - **Hardened OAuth 2.1 (PKCE S256):** Implements RFC 9728 protected resource metadata, RFC 8414 authorization server metadata, RFC 7591 dynamic client registration, and RFC 7009 token/client revocation — with optional TOTP MFA, redirect host allowlisting, registration lock-down, rate limiting, and static client credentials.
 - **Stateless & fast Streamable HTTP transport:** Handles each `POST /mcp` independently with Brotli/gzip compression (for responses ≥ 1 KB), tuned keep-alive timeouts, HSTS on HTTPS, and structured JSON audit/timing logs. Container restarts never leave clients with dead sessions.
 - **Ready-to-use Ubuntu 24.04 sandbox:** Preinstalled with Node.js 22 LTS, `git`, GitHub CLI (`gh`), `ripgrep`, `fd`, `jq`, `curl`, `build-essential`, `openssh-client`, and `tini`. Server secrets are automatically stripped from tool subprocess environments.
@@ -158,15 +161,20 @@ If your MCP client requires a fixed client ID instead of dynamic registration, s
 
 ### Tip: getting the fastest results from cloud clients (e.g. Gemini)
 
-Cloud MCP clients incur network + LLM round-trip latency on every tool call (and some enforce a per-turn tool-call cap). Adding a short instruction to your client's Gem / system prompt dramatically speeds up multi-file work:
+Each tool call adds a round trip. Paste this into your Gem or system prompt to help the client choose the shortest path for each task.
 
 ```text
-When using latch-mcp, conserve tool calls:
-1. Start unfamiliar repos with one `inspect_workspace` call.
-2. Combine multiple file reads, listings, and greps into a single `batch_read` call.
-3. Apply multi-file edits and run tests/builds in a single `edit_files` call using `verify`.
-4. Chain related shell commands with `&&` in one `run_shell` call.
+When using latch-mcp, choose the tools that fit the task.
+- If the repo path is unknown, use discover_workspaces. Use inspect_workspace for a project overview.
+- Check git_overview and git_diff before editing a working tree with existing changes.
+- Use list_symbols and read_symbol for targeted reads. Use find_definition and find_references to trace a change.
+- Combine independent reads and searches in batch_read.
+- Use edit_files with dry_run and return_diff for a preview. Use expected_hash from read_file to guard against stale edits.
+- Use get_diagnostics for quick feedback and verify for short tests. Check the exit code even when edits succeeded.
+- Use start_process for long jobs. Pass process_id and the last next_cursor to read_process, with wait_ms to avoid busy polling.
 ```
+
+After upgrading, refresh the client's tool list or start a new conversation if the new tools are missing. Adding tools requires no new OAuth scopes. Existing tokens still depend on the same public URL, signing secret and client registration.
 
 ## Deploying on Coolify
 
@@ -198,35 +206,75 @@ The container entrypoint automatically fixes ownership if bind mounts arrive own
 
 ## Available Tools
 
-All relative paths resolve against `WORKSPACE_DIR` (default `/home/devagent/workspace`).
+Relative tool paths start at `WORKSPACE_DIR` (default `/home/devagent/workspace`). For `git_diff`, `paths` filters are relative to the directory selected by `path`. A trailing `?` marks an optional argument. All 21 tools advertise an MCP `outputSchema` and return text and `structuredContent` on success.
+
+[Workspace and Git](#workspace-and-git) · [Files and search](#files-and-search) · [Code navigation](#code-navigation-and-diagnostics) · [Edits and undo](#edits-and-undo) · [Commands](#commands-and-background-jobs)
+
+### Workspace and Git
 
 | Tool | Parameters | Behavior |
 | --- | --- | --- |
 | `discover_workspaces` | `path?`, `max_depth?`, `max_workspaces?`, `include_git?` | Finds repositories and package roots, identifies package managers and lists project commands without running them. |
+| `inspect_workspace` | `path?`, `max_depth?` | Single-call repo orientation: returns git branch/status/recent commits, bounded file tree (default depth 2), and key manifests/instructions (`AGENTS.md`, `CLAUDE.md`, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile`) under a ~32 KB budget. |
 | `git_overview` | `path?`, `max_commits?`, `max_files?`, `include_remotes?` | Shows branch, upstream, changed files, recent commits, stash and operations in progress. |
 | `git_diff` | `path?`, `scope?`, `base_ref?`, `head_ref?`, `paths?`, `context_lines?`, `name_only?`, `offset?`, `limit?`, `max_bytes?`, `patch_offset?` | Select unstaged, staged or all tracked changes, or compare refs. Continue with `next_offset` for files and `next_patch_offset` within large patches. |
+
+### Files and search
+
+| Tool | Parameters | Behavior |
+| --- | --- | --- |
+| `batch_read` | `operations` | Runs 1–25 read-only operations (`read`, `files`, `grep`) concurrently in a single tool call, preserving order under a ~128 KB aggregate budget with per-item inline errors. |
+| `search_workspace` | `mode`, `path?`, `pattern?`, `max_depth?`, `glob?`, `context_lines?` | `mode="files"` lists files using `fd`/`rg` (respects `.gitignore`, skips `.git`, includes hidden files; capped at 1,000 files). `mode="grep"` searches contents with `rg` grouped by filename, optional `context_lines` (0–10), and a 64 KB cap. 30 s timeout. |
+| `read_file` | `path`, `start_line?`, `end_line?` | Reads a UTF-8 text file with 1-based line numbers. Returns a full-file SHA-256 for use as `expected_hash` in either edit tool. Rejects binary files. Output is capped at ~64 KB and includes the next `start_line` to continue reading. |
+| `write_file` | `path`, `content` | Creates parent directories as needed and writes atomically (temporary file + rename), preserving the permissions of existing files. |
+
+### Code navigation and diagnostics
+
+| Tool | Parameters | Behavior |
+| --- | --- | --- |
 | `list_symbols` | `path`, `query?`, `kinds?`, `exported_only?`, `include_children?`, `max_depth?`, `limit?` | Lists declarations in a file or directory using Tree-sitter. |
 | `read_symbol` | `path`, `symbol`, `kind?`, `occurrence?`, `include_docs?`, `context_lines?`, `max_bytes?` | Reads a named declaration such as `ClassName.method` with numbered lines. |
 | `find_definition` | `path?`, `line?`, `column?`, `symbol?`, `include_external?`, `include_declaration_preview?`, `limit?` | Locates definitions by name or source position. |
 | `find_references` | `path?`, `line?`, `column?`, `symbol?`, `include_declarations?`, `limit?` | Finds uses and reports whether matches are semantic or syntactic. |
 | `get_diagnostics` | `path?`, `severity?`, `include_suggestions?`, `max_depth?`, `limit?` | Reports syntax errors and, where enabled, TypeScript type errors. |
-| `inspect_workspace` | `path?`, `max_depth?` | Single-call repo orientation: returns git branch/status/recent commits, bounded file tree (default depth 2), and key manifests/instructions (`AGENTS.md`, `CLAUDE.md`, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile`) under a ~32 KB budget. |
-| `batch_read` | `operations` | Runs 1–25 read-only operations (`read`, `files`, `grep`) concurrently in a single tool call, preserving order under a ~128 KB aggregate budget with per-item inline errors. |
+
+TypeScript and JavaScript navigation uses the server’s TypeScript 5.9 language service within the active project. For JavaScript type checks, enable `checkJs` or `// @ts-check`. Python, Go, Rust, Java, C/C++, C#, Ruby, PHP, Bash and CSS use Tree-sitter for syntactic matches and syntax diagnostics. Scans are limited to 250 files and 512 KiB per source file. Check `truncated` and narrow the path for large projects.
+
+### Edits and undo
+
+| Tool | Parameters | Behavior |
+| --- | --- | --- |
+| `edit_file` | `path`, `old_str`, `new_str`, `expected_hash?` | Replaces a single exact occurrence of `old_str`. On mismatch or ambiguity, returns candidate snippets/line previews so clients can self-correct without an extra read turn. |
 | `edit_files` | `edits`, `expected_hashes?`, `dry_run?`, `return_diff?`, `verify?`, `rollback_on_failure?` | Validates 1–50 edits before writing. Use `dry_run` with `return_diff` to preview without running verification. On write failure, attempts to restore earlier writes. Failed verification keeps changes by default. Rollback restores edited files only and reports conflicts if their contents changed during verification. |
 | `undo_edit` | `edit_id?`, `path?`, `dry_run?`, `return_diff?`, `force?` | Restores an entire edit batch. A path selects the latest batch touching that file. Later changes block undo unless forced. History is shared across clients, held in memory (50 entries or 16 MiB), and lost on restart. |
+
+**Preview and verify a change**
+
+For example, to change a retry limit, call `edit_files` with these arguments. The preview leaves the file untouched and skips verification.
+
+```json
+{
+  "edits": [
+    { "path": "src/config.ts", "old_str": "const retries = 2;", "new_str": "const retries = 3;" }
+  ],
+  "dry_run": true,
+  "return_diff": true
+}
+```
+
+To apply the change, remove `dry_run` and add `"verify": { "command": "npm test" }`. Set `"rollback_on_failure": true` to restore edited files if verification fails. Rollback cannot undo other side effects of the command. To undo a successful edit later, pass its `edit_id` to `undo_edit`. Using the ID matters when several clients share a workspace.
+
+### Commands and background jobs
+
+| Tool | Parameters | Behavior |
+| --- | --- | --- |
+| `run_shell` | `command`, `cwd?`, `timeout_ms?` | Executes `/bin/bash -c "<command>"` as `devagent` (passwordless `sudo` available). Default timeout 60 s, max 90 s (stays below Cloudflare's 100 s proxy timeout). Returns `exit_code` and non-empty `stdout`/`stderr` truncated to ~32 KB (head and tail preserved). Kills the full process group (including `sudo` children) on timeout. |
 | `start_process` | `command`, `cwd?`, `name?`, `timeout_ms?` | Runs a noninteractive background job. Returns a process ID. Up to 8 simultaneous jobs, 30 minutes by default, 4 hours maximum. |
 | `list_processes` | `status?` | Lists running and finished jobs shared across clients on this server. Keeps up to 32 jobs, expiring finished jobs after 15 minutes. Restarting clears jobs and logs. |
 | `read_process` | `process_id`, `cursor?`, `max_bytes?`, `stream?`, `wait_ms?` | Keep a separate `next_cursor` for each stream. Wait up to 30 seconds for output. Each job retains the latest 512 KiB across both streams and reports skipped bytes. |
 | `stop_process` | `process_id`, `force?`, `grace_ms?`, `remove?` | Stops the process group, escalating to SIGKILL after 2 seconds by default. Set `remove` to discard the log. |
-| `run_shell` | `command`, `cwd?`, `timeout_ms?` | Executes `/bin/bash -c "<command>"` as `devagent` (passwordless `sudo` available). Default timeout 60 s, max 90 s (stays below Cloudflare's 100 s proxy timeout). Returns `exit_code` and non-empty `stdout`/`stderr` truncated to ~32 KB (head and tail preserved). Kills the full process group (including `sudo` children) on timeout. |
-| `read_file` | `path`, `start_line?`, `end_line?` | Reads a UTF-8 text file with 1-based line numbers. Returns a full-file SHA-256 for use as `expected_hash` in either edit tool. Rejects binary files. Output is capped at ~64 KB and includes the next `start_line` to continue reading. |
-| `write_file` | `path`, `content` | Creates parent directories as needed and writes atomically (temporary file + rename), preserving the permissions of existing files. |
-| `edit_file` | `path`, `old_str`, `new_str`, `expected_hash?` | Replaces a single exact occurrence of `old_str`. On mismatch or ambiguity, returns candidate snippets/line previews so clients can self-correct without an extra read turn. |
-| `search_workspace` | `mode`, `path?`, `pattern?`, `max_depth?`, `glob?`, `context_lines?` | `mode="files"` lists files using `fd`/`rg` (respects `.gitignore`, skips `.git`, includes hidden files; capped at 1,000 files). `mode="grep"` searches contents with `rg` grouped by filename, optional `context_lines` (0–10), and a 64 KB cap. 30 s timeout. |
 
 Server-only environment variables (`ADMIN_PASSPHRASE`, `ADMIN_TOTP_SECRET`, `JWT_SECRET`, `OAUTH_CLIENT_SECRET`, `NODE_ENV`, `PORT`, and `HOST`) are stripped from processes launched by `start_process`, `run_shell`, `edit_files`, and `search_workspace`.
-
-TypeScript and JavaScript navigation uses the server’s TypeScript 5.9 language service within the active project. For JavaScript type checks, enable `checkJs` or `// @ts-check`. Python, Go, Rust, Java, C/C++, C#, Ruby, PHP, Bash and CSS use Tree-sitter for syntactic matches and syntax diagnostics. Scans are limited to 250 files and 512 KiB per source file. Check `truncated` and narrow the path for large projects.
 
 ## Configuration
 
@@ -357,12 +405,19 @@ Rate limits count requests per client IP. If `TRUST_PROXY` does not match the nu
 <details>
 <summary><strong>A command returns <code>timed_out: true</code></strong></summary>
 
-`run_shell` stops a command after 90 s at most. Start long jobs in the background with their output in a file, then read the file in later calls:
+The default `run_shell` timeout is 60 seconds and the maximum is 90 seconds. For a longer build, call `start_process` with these arguments.
 
-```sh
-setsid nohup npm run build > /tmp/build.log 2>&1 &
-tail -n 50 /tmp/build.log
+```json
+{ "command": "npm run build", "name": "build", "timeout_ms": 1800000 }
 ```
+
+Copy the returned `process_id` into a `read_process` call.
+
+```json
+{ "process_id": "<returned ID>", "cursor": 0, "wait_ms": 10000 }
+```
+
+Use the returned `next_cursor` as the next `cursor`. Keep reading until the job has finished and `has_more` is false, then check `exit_code`. If `dropped_bytes` is positive, older output has already left the buffer. Use `list_processes` to recover a job ID or `stop_process` to cancel the job.
 
 </details>
 
