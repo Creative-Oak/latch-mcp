@@ -75,7 +75,14 @@ function toWebRequest(req: ExpressRequest, baseUrl: string): Request {
 export function createApp(config: Config): express.Express {
   const app = express();
   app.disable("x-powered-by");
-  app.set("trust proxy", 1); // Coolify / Traefik terminates TLS in front of us
+  app.set("trust proxy", config.trustProxy);
+
+  if (config.publicBaseUrl.startsWith("https://")) {
+    app.use((_req, res, next) => {
+      res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+      next();
+    });
+  }
 
   const attachTools = createToolRegistrar({ workspaceDir: config.workspaceDir });
   const serverInfo = { name: SERVER_NAME, version: SERVER_VERSION };
@@ -89,7 +96,7 @@ export function createApp(config: Config): express.Express {
   };
 
   app.get("/health", (_req, res) => {
-    res.json({ status: "ok", name: SERVER_NAME, version: SERVER_VERSION });
+    res.json({ status: "ok" });
   });
 
   const oauth = createOAuth(config);

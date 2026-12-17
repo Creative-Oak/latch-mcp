@@ -14,6 +14,7 @@ export interface Config {
   oauthAllowedRedirectHosts: string[];
   oauthDisableRegistration: boolean;
   corsAllowedOrigins: string[];
+  trustProxy: number;
   workspaceDir: string;
   stateDir: string;
 }
@@ -62,6 +63,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const port = Number(env.PORT?.trim() || "8787");
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`PORT must be 1-65535, got "${env.PORT}"`);
 
+  const trustProxy = Number(env.TRUST_PROXY?.trim() || "1");
+  if (!Number.isInteger(trustProxy) || trustProxy < 0 || trustProxy > 10) {
+    throw new Error(`TRUST_PROXY must be 0-10, got "${env.TRUST_PROXY}"`);
+  }
+
   const home = os.homedir();
   return {
     port,
@@ -76,6 +82,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     oauthAllowedRedirectHosts: parseList(env.OAUTH_ALLOWED_REDIRECT_HOSTS).map((h) => h.toLowerCase()),
     oauthDisableRegistration: parseBool(env.OAUTH_DISABLE_REGISTRATION),
     corsAllowedOrigins: parseList(env.CORS_ALLOWED_ORIGINS).map((o) => o.replace(/\/+$/, "")),
+    trustProxy,
     workspaceDir: env.WORKSPACE_DIR?.trim() || path.join(home, "workspace"),
     stateDir: env.STATE_DIR?.trim() || path.join(home, ".latch-mcp"),
   };

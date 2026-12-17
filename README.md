@@ -45,13 +45,13 @@ docker run -d --name latch-mcp \
 
 ### 3. Put behind HTTPS and verify
 
-Terminate TLS in front of port `8787` using your reverse proxy (Caddy, Traefik, Nginx, Cloudflare Tunnel, etc.). The Express app trusts one proxy hop (`trust proxy = 1`) for client IP rate limiting.
+Terminate TLS in front of port `8787` using your reverse proxy (Caddy, Traefik, Nginx, Cloudflare Tunnel, etc.). The Express app trusts one proxy hop by default (`TRUST_PROXY=1`, set `TRUST_PROXY=2` if routing Cloudflare → Traefik → `latch-mcp`) for client IP rate limiting.
 
 Confirm the server is healthy:
 
 ```sh
 curl https://latch-mcp.yourdomain.com/health
-# {"status":"ok","name":"latch-mcp","version":"1.0.0"}
+# {"status":"ok"}
 ```
 
 ## Connecting an MCP Client
@@ -124,6 +124,7 @@ Server-only environment variables (`ADMIN_PASSPHRASE`, `ADMIN_TOTP_SECRET`, `JWT
 | `OAUTH_ALLOWED_REDIRECT_HOSTS` | No | — | Optional comma-separated host allowlist for `/register` and `/authorize` (exact hosts or `*.domain.com` wildcards, e.g. `oauth-redirect.googleusercontent.com,claude.ai,localhost`). Strongly recommended in production. |
 | `OAUTH_DISABLE_REGISTRATION` | No | `false` | Set to `true` to disable `POST /register` (and omit `registration_endpoint` from metadata) once your client is registered or when using `OAUTH_CLIENT_ID`. |
 | `CORS_ALLOWED_ORIGINS` | No | `*` | Optional comma-separated origin allowlist for CORS headers. |
+| `TRUST_PROXY` | No | `1` | Number of reverse-proxy hops (`0`–`10`) trusted for `req.ip` rate limiting and audit logs (e.g. `1` for Traefik/Coolify, `2` for Cloudflare → Traefik). |
 | `OAUTH_CLIENT_ID` | No | — | Pre-configured OAuth client ID (in addition to or instead of dynamic registration). |
 | `OAUTH_CLIENT_SECRET` | No | — | Secret for the pre-configured client (`client_secret_post` or `client_secret_basic`). Omit for a public client. |
 | `OAUTH_REDIRECT_URIS` | With `OAUTH_CLIENT_ID` | — | Comma-separated redirect URI allowlist for the pre-configured client. |
@@ -159,7 +160,7 @@ Server-only environment variables (`ADMIN_PASSPHRASE`, `ADMIN_TOTP_SECRET`, `JWT
 
 | Method & Path | Purpose |
 | --- | --- |
-| `GET /health` | Unauthenticated liveness probe returning server name and version. |
+| `GET /health` | Unauthenticated liveness probe returning `{"status":"ok"}`. |
 | `GET /.well-known/oauth-protected-resource` | RFC 9728 protected resource metadata (also served at `…/oauth-protected-resource/mcp`). |
 | `GET /.well-known/oauth-authorization-server` | RFC 8414 authorization server metadata. |
 | `POST /register` | RFC 7591 dynamic client registration (can be disabled via `OAUTH_DISABLE_REGISTRATION=true`). |
@@ -175,7 +176,7 @@ Server-only environment variables (`ADMIN_PASSPHRASE`, `ADMIN_TOTP_SECRET`, `JWT
 - **Redirect URIs:** Must use `https://`, or `http://` on loopback (`localhost`, `127.0.0.1`, `[::1]`, any port, per RFC 8252). When `OAUTH_ALLOWED_REDIRECT_HOSTS` is set, only matching hosts/wildcards are accepted at registration and authorization. Unknown clients or unregistered redirect URIs render an error page and never redirect.
 - **Tokens:** Access tokens expire after **1 hour**; refresh tokens expire after **30 days** and rotate on every use (with a 30-second replay grace window for retried requests).
 - **Revocation:** Revoke a single token or an entire client immediately via `POST /revoke` (every `/mcp` request verifies the client is still active and the token JTI is not revoked), or rotate `JWT_SECRET` and restart to invalidate all tokens globally.
-- **Rate limits:** Failed logins/admin revocations are capped at 10 per IP and 50 globally per 15 minutes. Failed `/token` attempts are capped at 30 per IP and 150 globally per 15 minutes. Dynamic registrations are capped at 20 per IP and 200 globally per hour (maximum 200 stored dynamic clients).
+- **Rate limits:** Failed logins/admin revocations are capped at 10 per IP and 50 globally per 15 minutes. `GET /authorize` requests are capped at 60 per IP and 300 globally per 15 minutes. Failed `/token` attempts are capped at 30 per IP and 150 globally per 15 minutes. Dynamic registrations are capped at 20 per IP and 200 globally per hour (maximum 200 stored dynamic clients).
 
 ## Local Development
 

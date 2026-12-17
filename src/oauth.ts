@@ -19,6 +19,9 @@ const REGISTER_MAX_GLOBAL = 200;
 const TOKEN_WINDOW_MS = 15 * 60 * 1000;
 const TOKEN_MAX_FAILURES_PER_IP = 30;
 const TOKEN_MAX_FAILURES_GLOBAL = 150;
+const AUTHORIZE_GET_WINDOW_MS = 15 * 60 * 1000;
+const AUTHORIZE_GET_MAX_PER_IP = 60;
+const AUTHORIZE_GET_MAX_GLOBAL = 300;
 const MAX_REDIRECT_URIS = 10;
 const MAX_REDIRECT_URI_LENGTH = 2048;
 const SCOPE = "mcp";
@@ -442,6 +445,7 @@ export function createOAuth(config: Config): OAuth {
   const loginLimiter = new WindowLimiter(LOGIN_MAX_FAILURES_PER_IP, LOGIN_MAX_FAILURES_GLOBAL, LOGIN_WINDOW_MS);
   const registerLimiter = new WindowLimiter(REGISTER_MAX_PER_IP, REGISTER_MAX_GLOBAL, REGISTER_WINDOW_MS);
   const tokenLimiter = new WindowLimiter(TOKEN_MAX_FAILURES_PER_IP, TOKEN_MAX_FAILURES_GLOBAL, TOKEN_WINDOW_MS);
+  const authorizeGetLimiter = new WindowLimiter(AUTHORIZE_GET_MAX_PER_IP, AUTHORIZE_GET_MAX_GLOBAL, AUTHORIZE_GET_WINDOW_MS);
 
   const sweep = setInterval(() => {
     const now = Date.now();
@@ -679,6 +683,16 @@ export function createOAuth(config: Config): OAuth {
     const source = (req.method === "POST" ? req.body : req.query) as Record<string, unknown>;
     const params = readAuthorizeParams(source ?? {});
     securePageHeaders(res);
+
+    if (req.method === "GET") {
+      const ip = req.ip ?? "unknown";
+      if (authorizeGetLimiter.blocked(ip)) {
+        logEvent("authorize_rate_limited", { ip });
+        res.status(429).setHeader("Retry-After", "900").type("html").send(renderErrorPage("Too many authorization requests. Wait 15 minutes and try again."));
+        return;
+      }
+      authorizeGetLimiter.hit(ip);
+    }
 
     let client: Client;
     let redirectUri: string;

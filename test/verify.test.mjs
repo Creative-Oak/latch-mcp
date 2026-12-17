@@ -69,10 +69,11 @@ async function callTool(token, name, args) {
 describe("latch-mcp", () => {
   let tokens;
 
-  test("GET /health returns 200", async () => {
+  test("GET /health returns 200 without leaking version", async () => {
     const res = await fetch(`${base}/health`);
     assert.equal(res.status, 200);
-    assert.equal((await res.json()).status, "ok");
+    assert.deepEqual(await res.json(), { status: "ok" });
+    assert.equal(res.headers.get("strict-transport-security"), null);
   });
 
   test("protected resource metadata (RFC 9728)", async () => {
@@ -699,6 +700,44 @@ describe("latch-mcp security hardening", () => {
       });
       assert.equal(reg.status, 403);
       assert.equal((await reg.json()).error, "registration_disabled");
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
+  test("HTTPS publicBaseUrl sets HSTS and GET /authorize is rate limited", async () => {
+    const srv = http.createServer();
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+    srv.on(
+      "request",
+      createApp(
+        loadConfig({
+          PUBLIC_BASE_URL: "https://latch.example.com",
+          ADMIN_PASSPHRASE: PASSPHRASE,
+          JWT_SECRET: randomBytes(48).toString("base64url"),
+          TRUST_PROXY: "2",
+          WORKSPACE_DIR: path.join(secTmp, "workspace"),
+          STATE_DIR: path.join(secTmp, "state-hsts"),
+        }),
+      ),
+    );
+    try {
+      const health = await fetch(`${url}/health`);
+      assert.equal(health.status, 200);
+      assert.equal(health.headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains");
+
+      let saw429 = false;
+      for (let i = 0; i < 62; i++) {
+        const res = await fetch(`${url}/authorize?client_id=missing`);
+        if (res.status === 429) {
+          saw429 = true;
+          assert.equal(res.headers.get("retry-after"), "900");
+          break;
+        }
+        assert.equal(res.status, 400);
+      }
+      assert.equal(saw429, true, "expected GET /authorize to return 429 after 60 requests");
     } finally {
       await new Promise((r) => srv.close(r));
     }
