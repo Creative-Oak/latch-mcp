@@ -12,7 +12,7 @@ import { loadConfig } from "../dist/config.js";
 
 const PASSPHRASE = "correct horse battery staple";
 const REDIRECT_URI = "http://localhost:53682/callback";
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dev-mcp-test-"));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "latch-mcp-test-"));
 const workspace = path.join(tmp, "workspace");
 fs.mkdirSync(workspace);
 
@@ -65,7 +65,7 @@ async function callTool(token, name, args) {
   return { text: body.result.content.map((c) => c.text).join(""), isError: body.result.isError === true };
 }
 
-describe("dev-mcp", () => {
+describe("latch-mcp", () => {
   let tokens;
 
   test("GET /health returns 200", async () => {
@@ -271,7 +271,7 @@ describe("dev-mcp", () => {
       capabilities: {},
       clientInfo: { name: "verify", version: "1.0.0" },
     });
-    assert.equal(init.result.serverInfo.name, "dev-mcp");
+    assert.equal(init.result.serverInfo.name, "latch-mcp");
     const body = await rpc(tokens.access_token, "tools/list", {}, 2);
     const names = body.result.tools.map((t) => t.name).sort();
     assert.deepEqual(names, ["edit_file", "read_file", "run_shell", "search_workspace", "write_file"]);

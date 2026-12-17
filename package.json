@@ -1,5 +1,5 @@
 {
-  "name": "gemini-mcp-dev",
+  "name": "latch-mcp",
   "version": "1.0.0",
   "private": true,
   "description": "Streamable HTTP MCP server with OAuth 2.1 PKCE that gives an MCP client developer access inside an isolated container",

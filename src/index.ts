@@ -11,11 +11,11 @@ try {
 
 const app = createApp(config);
 const server = app.listen(config.port, config.host, () => {
-  console.log(`[dev-mcp] listening on http://${config.host}:${config.port} (public: ${config.publicBaseUrl}/mcp)`);
+  console.log(`[latch-mcp] listening on http://${config.host}:${config.port} (public: ${config.publicBaseUrl}/mcp)`);
 });
 
 const shutdown = (signal: string) => {
-  console.log(`[dev-mcp] ${signal} received, shutting down`);
+  console.log(`[latch-mcp] ${signal} received, shutting down`);
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 5000).unref();
 };

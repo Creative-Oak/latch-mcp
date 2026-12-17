@@ -248,7 +248,7 @@ function renderLoginPage(opts: {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex">
-  <title>Authorize — dev-mcp</title>
+  <title>Authorize — latch-mcp</title>
   <style>
     :root {
       --paper: #fbfbfa; --raised: #ffffff; --ink: #0b0b0c; --muted: #4a4a4f; --faint: #6b6b70;
@@ -284,7 +284,7 @@ function renderLoginPage(opts: {
   </style>
 </head>
 <body>
-  <header>dev-mcp</header>
+  <header>latch-mcp</header>
   <main>
     <h1>Authorize access</h1>
     <p><strong>${escapeHtml(opts.clientName)}</strong> asks for full developer access to this container.</p>
@@ -391,7 +391,7 @@ export function createOAuth(config: Config): OAuth {
     authorization_servers: [issuer],
     bearer_methods_supported: ["header"],
     scopes_supported: [SCOPE],
-    resource_name: "dev-mcp",
+    resource_name: "latch-mcp",
   };
   const authorizationServerMetadata = {
     issuer,
@@ -738,7 +738,7 @@ export function createOAuth(config: Config): OAuth {
       logEvent("token", { grant_type: grantType, client_id: client.client_id });
     } catch (err) {
       if (err instanceof OAuthError) {
-        if (err.status === 401) res.setHeader("WWW-Authenticate", 'Basic realm="dev-mcp"');
+        if (err.status === 401) res.setHeader("WWW-Authenticate", 'Basic realm="latch-mcp"');
         res.status(err.status).json({ error: err.error, error_description: err.description });
         return;
       }

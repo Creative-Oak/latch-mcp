@@ -5,7 +5,7 @@ import type { Config } from "./config.js";
 import { createOAuth } from "./oauth.js";
 import { registerTools } from "./tools.js";
 
-export const SERVER_NAME = "dev-mcp";
+export const SERVER_NAME = "latch-mcp";
 export const SERVER_VERSION = "1.0.0";
 
 function createMcpServer(config: Config): McpServer {

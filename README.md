@@ -1,124 +1,173 @@
-# dev-mcp
+# latch-mcp
 
-A Streamable HTTP [MCP](https://modelcontextprotocol.io) server that gives a remote MCP client (for example Gemini Cloud MCP) developer access inside an isolated Ubuntu 24.04 container. The container user `devagent` has passwordless `sudo`. A built-in single-user OAuth 2.1 (PKCE) server protects the endpoint.
+A self-hosted, Streamable HTTP [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that gives remote AI clients developer access inside an isolated Ubuntu 24.04 container — protected by a built-in single-user OAuth 2.1 (PKCE) server.
 
-> **Warning:** Anyone who gets a token has root in this container. Use a long `ADMIN_PASSPHRASE`, keep `JWT_SECRET` private, and do not mount host paths or the Docker socket that you do not want the agent to control.
+Connect cloud or desktop MCP clients (such as Gemini, Claude, or custom agents) to your own containerized Linux workspace to read, search, edit code, and run shell commands — with no external identity provider or sticky session infrastructure required.
 
-## Tools
+> [!WARNING]
+> **Security model:** Anyone who obtains a valid OAuth token can execute arbitrary commands as `devagent` with passwordless `sudo` inside the container.
+> - Use a strong, high-entropy `ADMIN_PASSPHRASE` and keep `JWT_SECRET` private.
+> - Always serve `latch-mcp` behind HTTPS.
+> - Never mount sensitive host directories or the Docker socket into the container unless you explicitly trust the agent with them.
 
-| Tool | Input | What it does |
-| --- | --- | --- |
-| `run_shell` | `command`, `cwd?`, `timeout_ms?` | Runs `/bin/bash -lc "<command>"` as `devagent`. Default cwd `/home/devagent/workspace`, default timeout 60 s, max 120 s. Returns `exit_code`, `stdout`, `stderr`. Combined output is cut to ~32 KB (head and tail kept). On timeout the whole process group is killed. |
-| `read_file` | `path`, `start_line?`, `end_line?` | Returns lines with 1-based numbers. Output is capped at ~64 KB and says where to continue. |
-| `write_file` | `path`, `content` | Creates parent directories and writes atomically (temp file + rename). Keeps the mode of an existing file. |
-| `edit_file` | `path`, `old_str`, `new_str` | Replaces one exact match. Fails with the line numbers when `old_str` matches 0 or more than 1 time. |
-| `search_workspace` | `mode`, `path?`, `pattern?`, `max_depth?`, `glob?` | `files`: lists files with `fdfind`/`fd` (respects `.gitignore`, max 1000). `grep`: `rg` with line numbers, max 200 matches. |
+## Features
 
-Relative paths resolve against `/home/devagent/workspace`.
+- **Five focused developer tools:** `run_shell`, `read_file`, `write_file`, `edit_file`, and `search_workspace`.
+- **Built-in OAuth 2.1 (PKCE S256):** Implements RFC 9728 protected resource metadata, RFC 8414 authorization server metadata, and RFC 7591 dynamic client registration — plus optional static client credentials.
+- **Stateless Streamable HTTP transport:** Every `POST /mcp` request is handled independently without session state, so container restarts and network drops never leave clients with dead sessions.
+- **Ready-to-use Ubuntu 24.04 sandbox:** Preinstalled with Node.js 22 LTS, `git`, `ripgrep`, `fd`, `jq`, `curl`, `build-essential`, `openssh-client`, and `tini`. Server secrets are automatically stripped from tool subprocess environments.
+- **Optional Forgejo / Gitea integration:** Pass a Forgejo/Gitea URL and token to authenticate `git` over HTTPS without writing credentials to disk.
 
-## Endpoints
+## Quick Start
 
-| Method and path | Purpose |
-| --- | --- |
-| `GET /health` | Liveness check (no auth). |
-| `GET /.well-known/oauth-protected-resource` | RFC 9728 resource metadata. Also served at `…/oauth-protected-resource/mcp`. |
-| `GET /.well-known/oauth-authorization-server` | RFC 8414 authorization server metadata. |
-| `POST /register` | RFC 7591 dynamic client registration. |
-| `GET /authorize`, `POST /authorize` | Passphrase login page. Issues a single-use code (60 s TTL). |
-| `POST /token` | `authorization_code` (PKCE S256) and `refresh_token` grants. HS256 JWTs: access 1 h, refresh 30 d, refresh tokens rotate. |
-| `POST /mcp` | MCP Streamable HTTP. Needs `Authorization: Bearer <access_token>`. |
-| `GET /mcp`, `DELETE /mcp` | Return `405` (after the bearer check): the server is stateless (see below). |
+### 1. Create a `.env` file
 
-### Transport mode
-
-The server runs the SDK's `StreamableHTTPServerTransport` in **stateless** mode with JSON responses. Each `POST /mcp` gets a fresh server instance and no `Mcp-Session-Id`. A reconnect or a container restart can never leave a client with a dead session. The MCP spec allows a server to answer `GET` (standalone SSE stream) and `DELETE` (end session) with `405 Method Not Allowed`; clients then continue with `POST` only.
-
-### OAuth details
-
-- Only `S256` PKCE is accepted. `code_verifier` must be 43–128 characters.
-- Redirect URIs must be `https://`, or `http://` on `localhost`/`127.0.0.1`/`[::1]` (any port, RFC 8252).
-- An unknown client or an unregistered `redirect_uri` shows an error page and never redirects.
-- The login page shows the client name and the redirect host. Check them before you enter the passphrase.
-- Failed logins are limited to 10 per IP and 50 in total per 15 minutes.
-- Registered clients are saved to `$STATE_DIR/clients.json`, so they survive restarts when that path is on a volume.
-- Used refresh tokens are tracked in memory only. To revoke every token, change `JWT_SECRET` and redeploy.
-
-## Environment variables
-
-| Variable | Required | Description |
-| --- | --- | --- |
-| `PUBLIC_BASE_URL` | yes | Public HTTPS URL, e.g. `https://dev-mcp.yourdomain.com`. Used as issuer and to build `resource` (`$PUBLIC_BASE_URL/mcp`). |
-| `ADMIN_PASSPHRASE` | yes | Login secret, at least 12 characters. |
-| `JWT_SECRET` | yes | HS256 key, at least 32 characters. |
-| `OAUTH_CLIENT_ID` | no | Pre-configured client ID. |
-| `OAUTH_CLIENT_SECRET` | no | Secret for that client (`client_secret_post` or `client_secret_basic`). Leave empty for a public client. |
-| `OAUTH_REDIRECT_URIS` | with `OAUTH_CLIENT_ID` | Comma-separated redirect URI allowlist for the pre-configured client. |
-| `PORT` | no | Default `8787`. |
-| `HOST` | no | Default `0.0.0.0`. |
-| `WORKSPACE_DIR` | no | Default `/home/devagent/workspace`. |
-| `STATE_DIR` | no | Default `/home/devagent/.dev-mcp`. |
-| `FORGEJO_URL` | no | Forgejo or Gitea base URL, e.g. `https://git.example.com`. With `FORGEJO_TOKEN`, git over HTTPS to that host uses the token. |
-| `FORGEJO_TOKEN` | no | Forgejo access token. Commands see it as `$FORGEJO_TOKEN` (also for API calls); it is not written to disk. |
-| `FORGEJO_USER` | no | Username sent with the token. Default `git`; Forgejo takes the user from the token. |
-
-Generate secrets:
+Copy the example configuration and generate strong secrets:
 
 ```sh
-openssl rand -base64 32   # ADMIN_PASSPHRASE
-openssl rand -base64 48   # JWT_SECRET
+cp .env.example .env
+openssl rand -base64 32   # paste into ADMIN_PASSPHRASE
+openssl rand -base64 48   # paste into JWT_SECRET
 ```
 
-## Deploy on Coolify
+Set `PUBLIC_BASE_URL` in `.env` to the public HTTPS URL where the server will be reachable (for example, `https://latch-mcp.yourdomain.com`, without a trailing slash).
 
-1. Push this repository to a Git provider that Coolify can read.
-2. In Coolify, select **+ New → Application**, pick the repository, and set **Build Pack** to **Dockerfile**.
-3. Under **General**, set **Domains** to `https://dev-mcp.yourdomain.com` and **Ports Exposes** to `8787`.
-4. Under **Environment Variables**, add `PUBLIC_BASE_URL` (the same domain), `ADMIN_PASSPHRASE` and `JWT_SECRET`. Mark the two secrets as secret.
-5. Under **Persistent Storage**, add volumes (see below).
-6. Click **Deploy**. Coolify uses the Docker `HEALTHCHECK` (`GET /health`).
-7. Open `https://dev-mcp.yourdomain.com/health` and confirm `{"status":"ok",…}`.
+### 2. Build and run with Docker
 
-### Persistent volumes
+```sh
+docker build -t latch-mcp .
+docker run -d --name latch-mcp \
+  -p 8787:8787 \
+  --env-file .env \
+  -v latch-mcp-home:/home/devagent \
+  latch-mcp
+```
 
-| Container path | Holds |
-| --- | --- |
-| `/home/devagent/workspace` | Your repositories and worktrees. |
-| `/home/devagent/.cache` | Shared build caches (`CARGO_TARGET_DIR`, `GOCACHE`, `npm_config_cache`). |
-| `/home/devagent/.dev-mcp` | Registered OAuth clients. |
+### 3. Put behind HTTPS and verify
 
-Simpler option: mount one volume at `/home/devagent`. It covers the three paths above and also keeps `~/.ssh`, `~/.gitconfig` and shell history. The entrypoint gives root-owned bind mounts back to `devagent` at start.
+Terminate TLS in front of port `8787` using your reverse proxy (Caddy, Traefik, Nginx, Cloudflare Tunnel, etc.). The Express app trusts one proxy hop (`trust proxy = 1`) for client IP rate limiting.
 
-Packages that you install with `sudo apt-get` live in the container layer. A redeploy removes them. Add permanent tools to the `Dockerfile`.
+Confirm the server is healthy:
 
-## Connect Gemini (or another MCP client)
+```sh
+curl https://latch-mcp.yourdomain.com/health
+# {"status":"ok","name":"latch-mcp","version":"1.0.0"}
+```
 
-- **Server URL:** `https://dev-mcp.yourdomain.com/mcp`
+## Connecting an MCP Client
+
+Configure your remote MCP client with:
+
+- **Server URL:** `https://latch-mcp.yourdomain.com/mcp`
 - **Transport:** Streamable HTTP
-- **Auth:** OAuth. The client finds the metadata from the `401` response, registers itself at `/register`, and opens `/authorize`. Enter `ADMIN_PASSPHRASE` on the login page.
+- **Authentication:** OAuth 2.1
 
-If the client needs a fixed client ID instead of dynamic registration, set `OAUTH_CLIENT_ID`, `OAUTH_REDIRECT_URIS` and (optionally) `OAUTH_CLIENT_SECRET`, then give the same values to the client.
+When the client connects, it receives a `401` challenge pointing to `/.well-known/oauth-protected-resource`, discovers the OAuth endpoints automatically, registers itself via `POST /register`, and opens the `/authorize` consent page in your browser. Verify the client name and redirect host shown on the page, then enter your `ADMIN_PASSPHRASE`.
 
-## Development
+### Using a pre-configured (static) OAuth client
+
+If your MCP client requires a fixed client ID instead of dynamic registration, set `OAUTH_CLIENT_ID`, `OAUTH_REDIRECT_URIS`, and optionally `OAUTH_CLIENT_SECRET` in your environment, then supply those same values to the client.
+
+## Deploying on Coolify
+
+`latch-mcp` includes a multi-stage `Dockerfile` and built-in `HEALTHCHECK` (`GET /health`) ready for Coolify:
+
+1. Push this repository to a Git provider accessible from Coolify.
+2. Select **+ New → Application**, choose the repository, and set **Build Pack** to **Dockerfile**.
+3. Under **General**, set **Domains** to `https://latch-mcp.yourdomain.com` and **Ports Exposes** to `8787`.
+4. Under **Environment Variables**, add `PUBLIC_BASE_URL` (matching your domain), `ADMIN_PASSPHRASE`, and `JWT_SECRET`. Mark both secrets as secret.
+5. Under **Persistent Storage**, attach volumes (see [Persistent Storage](#persistent-storage)).
+6. Click **Deploy** and verify `https://latch-mcp.yourdomain.com/health`.
+
+## Persistent Storage
+
+Mounting a single volume at `/home/devagent` is the simplest setup — it preserves your workspace, caches, OAuth client registrations, `~/.ssh`, `~/.gitconfig`, and shell history across redeploys.
+
+If you prefer separate mounts:
+
+| Container path | Contents |
+| --- | --- |
+| `/home/devagent/workspace` | Git repositories and worktrees. |
+| `/home/devagent/.cache` | Shared build caches (`CARGO_TARGET_DIR`, `GOCACHE`, `npm_config_cache`). |
+| `/home/devagent/.latch-mcp` | Dynamically registered OAuth clients (`clients.json`). |
+
+The container entrypoint automatically fixes ownership if bind mounts arrive owned by `root`.
+
+> [!NOTE]
+> System packages installed at runtime with `sudo apt-get` live in the ephemeral container layer and are lost on redeploy. Add permanent system dependencies to the [`Dockerfile`](Dockerfile).
+
+## Available Tools
+
+All relative paths resolve against `WORKSPACE_DIR` (default `/home/devagent/workspace`).
+
+| Tool | Parameters | Behavior |
+| --- | --- | --- |
+| `run_shell` | `command`, `cwd?`, `timeout_ms?` | Executes `/bin/bash -lc "<command>"` as `devagent` (passwordless `sudo` available). Default timeout 60 s, max 120 s. Returns `exit_code`, `stdout`, and `stderr` with combined output truncated to ~32 KB (head and tail preserved). Kills the full process group (including `sudo` children) on timeout. |
+| `read_file` | `path`, `start_line?`, `end_line?` | Reads a UTF-8 text file with 1-based line numbers. Rejects binary files. Output is capped at ~64 KB and includes the next `start_line` to continue reading. |
+| `write_file` | `path`, `content` | Creates parent directories as needed and writes atomically (temporary file + rename), preserving the permissions of existing files. |
+| `edit_file` | `path`, `old_str`, `new_str` | Replaces a single exact occurrence of `old_str`. Fails (and lists matching line numbers) if `old_str` appears 0 times or more than once. |
+| `search_workspace` | `mode`, `path?`, `pattern?`, `max_depth?`, `glob?` | `mode="files"` lists files using `fd`/`rg` (respects `.gitignore`, skips `.git`, includes hidden files; capped at 1,000 files). `mode="grep"` searches file contents with `rg` and line numbers (capped at 200 matches). 30 s timeout. |
+
+Server-only environment variables (`ADMIN_PASSPHRASE`, `JWT_SECRET`, `OAUTH_CLIENT_SECRET`, `NODE_ENV`, `PORT`, and `HOST`) are stripped from processes launched by `run_shell` and `search_workspace`.
+
+## Configuration
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `PUBLIC_BASE_URL` | Yes | — | Public HTTPS base URL (e.g. `https://latch-mcp.yourdomain.com`). `http://` is only permitted for `localhost`, `127.0.0.1`, or `[::1]`. Used as OAuth issuer and to construct the resource URL (`$PUBLIC_BASE_URL/mcp`). |
+| `ADMIN_PASSPHRASE` | Yes | — | Passphrase for the OAuth login page (minimum 12 characters). |
+| `JWT_SECRET` | Yes | — | HS256 signing key for access and refresh tokens (minimum 32 characters). Rotating this value revokes all active tokens. |
+| `OAUTH_CLIENT_ID` | No | — | Pre-configured OAuth client ID (in addition to or instead of dynamic registration). |
+| `OAUTH_CLIENT_SECRET` | No | — | Secret for the pre-configured client (`client_secret_post` or `client_secret_basic`). Omit for a public client. |
+| `OAUTH_REDIRECT_URIS` | With `OAUTH_CLIENT_ID` | — | Comma-separated redirect URI allowlist for the pre-configured client. |
+| `PORT` | No | `8787` | Port the HTTP server listens on. |
+| `HOST` | No | `0.0.0.0` | Network interface to bind. |
+| `WORKSPACE_DIR` | No | `/home/devagent/workspace` (`~/workspace` locally) | Default working directory and base for relative tool paths. |
+| `STATE_DIR` | No | `/home/devagent/.latch-mcp` (`~/.latch-mcp` locally) | Directory where dynamically registered OAuth clients are stored. |
+| `FORGEJO_URL` | No | — | Forgejo or Gitea base URL (e.g. `https://git.example.com`). When paired with `FORGEJO_TOKEN`, configures a `git` credential helper for HTTPS remotes on that host. |
+| `FORGEJO_TOKEN` | No | — | Forgejo/Gitea access token. Read from the environment at runtime (never written to disk) and also available to shell commands as `$FORGEJO_TOKEN`. |
+| `FORGEJO_USER` | No | `git` | Username passed with `FORGEJO_TOKEN` during HTTPS git operations. |
+
+## Architecture & OAuth Details
+
+### Endpoints
+
+| Method & Path | Purpose |
+| --- | --- |
+| `GET /health` | Unauthenticated liveness probe returning server name and version. |
+| `GET /.well-known/oauth-protected-resource` | RFC 9728 protected resource metadata (also served at `…/oauth-protected-resource/mcp`). |
+| `GET /.well-known/oauth-authorization-server` | RFC 8414 authorization server metadata. |
+| `POST /register` | RFC 7591 dynamic client registration. |
+| `GET /authorize`, `POST /authorize` | Passphrase consent page; issues single-use authorization codes (60 s TTL). |
+| `POST /token` | Exchanges `authorization_code` (PKCE S256) or `refresh_token` grants for HS256 JWTs. |
+| `POST /mcp` | Stateless MCP Streamable HTTP endpoint (`Authorization: Bearer <access_token>`). |
+| `GET /mcp`, `DELETE /mcp` | Return `405 Method Not Allowed` (after bearer check), as permitted by the MCP spec for stateless servers. |
+
+### Security & token lifecycle
+
+- **PKCE:** Only `S256` is accepted (`code_verifier` must be 43–128 characters).
+- **Redirect URIs:** Must use `https://`, or `http://` on loopback (`localhost`, `127.0.0.1`, `[::1]`, any port, per RFC 8252). Unknown clients or unregistered redirect URIs render an error page and never redirect.
+- **Tokens:** Access tokens expire after **1 hour**; refresh tokens expire after **30 days** and rotate on every use (with a 30-second replay grace window for retried requests).
+- **Revocation:** Change `JWT_SECRET` and restart the server to invalidate all previously issued tokens immediately.
+- **Rate limits:** Failed logins are capped at 10 per IP and 50 globally per 15 minutes. Dynamic registrations are capped at 20 per IP and 200 globally per hour (maximum 200 stored dynamic clients).
+
+## Local Development
+
+Requires **Node.js 22+**, `ripgrep` (`rg`), and `fd` (`fd` or `fdfind`).
 
 ```sh
 npm install
-npm run build     # tsc → dist/
-npm test          # builds, then runs test/verify.test.mjs against an in-process server
+npm run build   # Compile TypeScript to dist/
+npm test        # Build and run end-to-end tests in test/verify.test.mjs
 ```
 
-Run locally (needs `rg` and `fd`):
+Run the server directly on your machine:
 
 ```sh
 PUBLIC_BASE_URL=http://localhost:8787 \
-ADMIN_PASSPHRASE='a long local passphrase' \
+ADMIN_PASSPHRASE='replace-with-a-long-local-passphrase' \
 JWT_SECRET="$(openssl rand -base64 48)" \
-WORKSPACE_DIR="$PWD" STATE_DIR=/tmp/dev-mcp-state \
+WORKSPACE_DIR="$PWD" \
+STATE_DIR=/tmp/latch-mcp-state \
 npm start
-```
-
-Build and run the image:
-
-```sh
-docker build -t dev-mcp .
-docker run --rm -p 8787:8787 --env-file .env -v dev-mcp-home:/home/devagent dev-mcp
 ```

@@ -50,6 +50,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       .map((s) => s.trim())
       .filter(Boolean),
     workspaceDir: env.WORKSPACE_DIR?.trim() || path.join(home, "workspace"),
-    stateDir: env.STATE_DIR?.trim() || path.join(home, ".dev-mcp"),
+    stateDir: env.STATE_DIR?.trim() || path.join(home, ".latch-mcp"),
   };
 }
