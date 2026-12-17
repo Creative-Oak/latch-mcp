@@ -171,3 +171,8 @@ WORKSPACE_DIR="$PWD" \
 STATE_DIR=/tmp/latch-mcp-state \
 npm start
 ```
+
+## License
+
+[MIT](LICENSE) © Creative Oak ApS
+
