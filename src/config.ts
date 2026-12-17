@@ -6,10 +6,14 @@ export interface Config {
   host: string;
   publicBaseUrl: string;
   adminPassphrase: string;
+  adminTotpSecret?: string;
   jwtSecret: string;
   oauthClientId?: string;
   oauthClientSecret?: string;
   oauthRedirectUris: string[];
+  oauthAllowedRedirectHosts: string[];
+  oauthDisableRegistration: boolean;
+  corsAllowedOrigins: string[];
   workspaceDir: string;
   stateDir: string;
 }
@@ -18,6 +22,18 @@ function required(env: NodeJS.ProcessEnv, name: string): string {
   const value = env[name]?.trim();
   if (!value) throw new Error(`Missing required environment variable ${name}`);
   return value;
+}
+
+function parseList(raw: string | undefined): string[] {
+  return (raw ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function parseBool(raw: string | undefined): boolean {
+  const v = raw?.trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes";
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -29,6 +45,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 
   const adminPassphrase = required(env, "ADMIN_PASSPHRASE");
   if (adminPassphrase.length < 12) throw new Error("ADMIN_PASSPHRASE must be at least 12 characters");
+
+  const adminTotpSecretRaw = env.ADMIN_TOTP_SECRET?.trim();
+  let adminTotpSecret: string | undefined;
+  if (adminTotpSecretRaw) {
+    const cleaned = adminTotpSecretRaw.toUpperCase().replace(/[\s-]+/g, "").replace(/=+$/, "");
+    if (!/^[A-Z2-7]{16,}$/.test(cleaned)) {
+      throw new Error("ADMIN_TOTP_SECRET must be a valid Base32 secret of at least 16 characters");
+    }
+    adminTotpSecret = cleaned;
+  }
 
   const jwtSecret = required(env, "JWT_SECRET");
   if (jwtSecret.length < 32) throw new Error("JWT_SECRET must be at least 32 characters");
@@ -42,13 +68,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     host: env.HOST?.trim() || "0.0.0.0",
     publicBaseUrl,
     adminPassphrase,
+    adminTotpSecret,
     jwtSecret,
     oauthClientId: env.OAUTH_CLIENT_ID?.trim() || undefined,
     oauthClientSecret: env.OAUTH_CLIENT_SECRET?.trim() || undefined,
-    oauthRedirectUris: (env.OAUTH_REDIRECT_URIS ?? "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean),
+    oauthRedirectUris: parseList(env.OAUTH_REDIRECT_URIS),
+    oauthAllowedRedirectHosts: parseList(env.OAUTH_ALLOWED_REDIRECT_HOSTS).map((h) => h.toLowerCase()),
+    oauthDisableRegistration: parseBool(env.OAUTH_DISABLE_REGISTRATION),
+    corsAllowedOrigins: parseList(env.CORS_ALLOWED_ORIGINS).map((o) => o.replace(/\/+$/, "")),
     workspaceDir: env.WORKSPACE_DIR?.trim() || path.join(home, "workspace"),
     stateDir: env.STATE_DIR?.trim() || path.join(home, ".latch-mcp"),
   };

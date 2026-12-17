@@ -4,7 +4,7 @@ import express, { type Request as ExpressRequest, type Response as ExpressRespon
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { Config } from "./config.js";
-import { createOAuth } from "./oauth.js";
+import { applyCorsHeaders, createOAuth } from "./oauth.js";
 import { createToolRegistrar } from "./tools.js";
 
 export const SERVER_NAME = "latch-mcp";
@@ -82,7 +82,10 @@ export function createApp(config: Config): express.Express {
   const serverOptions = {
     instructions:
       `Developer tools inside an isolated Ubuntu container. The user is devagent with passwordless sudo. ` +
-      `The default working directory is ${config.workspaceDir}.`,
+      `The default working directory is ${config.workspaceDir}. ` +
+      `Minimize tool calls and turns: start unfamiliar repos with inspect_workspace, combine multiple reads/searches with batch_read, ` +
+      `apply multi-file/multi-hunk changes (plus tests via verify) with edit_files, use context_lines on search_workspace grep, ` +
+      `and chain related shell commands with && in run_shell.`,
   };
 
   app.get("/health", (_req, res) => {
@@ -94,15 +97,13 @@ export function createApp(config: Config): express.Express {
 
   // CORS for browser-based MCP clients.
   app.use("/mcp", (req, res, next) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-    res.setHeader(
-      "Access-Control-Allow-Headers",
-      "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID",
-    );
-    res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate");
-    if (req.method === "OPTIONS") {
-      res.sendStatus(204);
+    if (
+      applyCorsHeaders(req, res, config.corsAllowedOrigins, {
+        methods: "GET, POST, DELETE, OPTIONS",
+        headers: "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID",
+        exposeHeaders: "Mcp-Session-Id, WWW-Authenticate",
+      })
+    ) {
       return;
     }
     next();
@@ -110,8 +111,14 @@ export function createApp(config: Config): express.Express {
 
   // Stateless Streamable HTTP: each POST gets a lightweight server + Web Standard transport,
   // avoiding the Node<->Web adapter and allowing direct response compression + timing logs.
+  const startRequestTimer = (req: ExpressRequest, res: ExpressResponse, next: express.NextFunction) => {
+    res.locals.mcpStart = performance.now();
+    next();
+  };
+
   const handleMcp = async (req: ExpressRequest, res: ExpressResponse) => {
-    const start = performance.now();
+    const reqStart = typeof res.locals.mcpStart === "number" ? (res.locals.mcpStart as number) : performance.now();
+    const handlerStart = performance.now();
     const rpcInfo = summarizeRpc(req.body);
     const server = new McpServer(serverInfo, serverOptions);
     attachTools(server);
@@ -119,13 +126,43 @@ export function createApp(config: Config): express.Express {
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
     });
+    let status = 500;
+    let rawBytes = 0;
+    let wireBytes = 0;
+    let encoding: "br" | "gzip" | undefined;
+    let handlerMs = 0;
+    let logged = false;
+    const emitLog = (aborted = false) => {
+      if (logged) return;
+      logged = true;
+      console.log(
+        JSON.stringify({
+          at: new Date().toISOString(),
+          mcp: "request",
+          client_id: typeof res.locals.oauthClientId === "string" ? res.locals.oauthClientId : undefined,
+          ip: req.ip,
+          ...rpcInfo,
+          status,
+          ms: Number((performance.now() - reqStart).toFixed(2)),
+          handler_ms: handlerMs,
+          bytes: rawBytes,
+          wire_bytes: wireBytes,
+          ...(encoding ? { encoding } : {}),
+          ...(aborted ? { aborted: true } : {}),
+        }),
+      );
+    };
+    res.once("finish", () => emitLog(false));
+    res.once("close", () => emitLog(!res.writableEnded));
+
     try {
       await server.connect(transport);
       const webRes = await transport.handleRequest(toWebRequest(req, config.publicBaseUrl), { parsedBody: req.body });
       const raw = Buffer.from(await webRes.arrayBuffer());
+      status = webRes.status;
+      rawBytes = raw.byteLength;
 
       let payload: Buffer = raw;
-      let encoding: "br" | "gzip" | undefined;
       if (raw.byteLength >= COMPRESS_MIN_BYTES && !webRes.headers.has("content-encoding")) {
         const chosen = negotiateEncoding(req.headers["accept-encoding"]);
         if (chosen === "br") {
@@ -136,6 +173,8 @@ export function createApp(config: Config): express.Express {
           encoding = "gzip";
         }
       }
+      wireBytes = payload.byteLength;
+      handlerMs = Number((performance.now() - handlerStart).toFixed(2));
 
       if (!res.headersSent) {
         res.status(webRes.status);
@@ -149,39 +188,19 @@ export function createApp(config: Config): express.Express {
         res.setHeader("Content-Length", String(payload.byteLength));
         res.end(payload);
       }
-
-      console.log(
-        JSON.stringify({
-          at: new Date().toISOString(),
-          mcp: "request",
-          ...rpcInfo,
-          status: webRes.status,
-          ms: Number((performance.now() - start).toFixed(2)),
-          bytes: raw.byteLength,
-          wire_bytes: payload.byteLength,
-          ...(encoding ? { encoding } : {}),
-        }),
-      );
     } catch (err) {
       console.error("[mcp] request failed", err);
+      status = 500;
+      handlerMs = Number((performance.now() - handlerStart).toFixed(2));
       if (!res.headersSent) {
         res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: "Internal server error" }, id: null });
       }
-      console.log(
-        JSON.stringify({
-          at: new Date().toISOString(),
-          mcp: "request",
-          ...rpcInfo,
-          status: 500,
-          ms: Number((performance.now() - start).toFixed(2)),
-        }),
-      );
     } finally {
       await Promise.allSettled([transport.close(), server.close()]);
     }
   };
 
-  app.post("/mcp", oauth.requireBearer, express.json({ limit: "20mb" }), handleMcp);
+  app.post("/mcp", startRequestTimer, oauth.requireBearer, express.json({ limit: "20mb" }), handleMcp);
   // No standalone SSE stream (GET) and no session to end (DELETE): the MCP spec allows 405 for both.
   const methodNotAllowed = (_req: ExpressRequest, res: ExpressResponse) => {
     res.status(405).setHeader("Allow", "POST").json({

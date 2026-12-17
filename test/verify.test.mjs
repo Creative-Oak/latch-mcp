@@ -9,6 +9,7 @@ import { after, before, describe, mock, test } from "node:test";
 import { decodeJwt } from "jose";
 import { createApp } from "../dist/app.js";
 import { loadConfig } from "../dist/config.js";
+import { generateTotp } from "../dist/oauth.js";
 
 const PASSPHRASE = "correct horse battery staple";
 const REDIRECT_URI = "http://localhost:53682/callback";
@@ -264,7 +265,7 @@ describe("latch-mcp", () => {
     assert.equal(res.status, 400);
   });
 
-  test("authenticated tools/list returns all 5 tools", async () => {
+  test("authenticated tools/list returns all 8 tools", async () => {
     assert.ok(tokens, "OAuth flow must run first");
     const init = await rpc(tokens.access_token, "initialize", {
       protocolVersion: "2025-06-18",
@@ -274,7 +275,16 @@ describe("latch-mcp", () => {
     assert.equal(init.result.serverInfo.name, "latch-mcp");
     const body = await rpc(tokens.access_token, "tools/list", {}, 2);
     const names = body.result.tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ["edit_file", "read_file", "run_shell", "search_workspace", "write_file"]);
+    assert.deepEqual(names, [
+      "batch_read",
+      "edit_file",
+      "edit_files",
+      "inspect_workspace",
+      "read_file",
+      "run_shell",
+      "search_workspace",
+      "write_file",
+    ]);
   });
 
   test("GET and DELETE /mcp return 405 for an authenticated client", async () => {
@@ -335,10 +345,16 @@ describe("latch-mcp", () => {
     const multi = await callTool(t, "edit_file", { path: "src/demo.txt", old_str: "beta", new_str: "BETA" });
     assert.equal(multi.isError, true);
     assert.match(multi.text, /matches 2 locations/);
+    assert.match(multi.text, /around line 2/);
 
     const missing = await callTool(t, "edit_file", { path: "src/demo.txt", old_str: "delta", new_str: "x" });
     assert.equal(missing.isError, true);
     assert.match(missing.text, /not found/);
+
+    const nearMiss = await callTool(t, "edit_file", { path: "src/demo.txt", old_str: "  gamma  ", new_str: "GAMMA" });
+    assert.equal(nearMiss.isError, true);
+    assert.match(nearMiss.text, /Closest candidate/);
+    assert.match(nearMiss.text, /3\tgamma/);
 
     const e = await callTool(t, "edit_file", { path: "src/demo.txt", old_str: "gamma", new_str: "GAMMA" });
     assert.equal(e.isError, false);
@@ -361,16 +377,89 @@ describe("latch-mcp", () => {
     assert.ok(long.text.length < 70_000, `read_file capped (${long.text.length})`);
     assert.match(long.text, /line 1 truncated/);
 
+    // empty stderr section is omitted to keep output compact
+    const clean = await callTool(t, "run_shell", { command: "echo only-stdout" });
+    assert.match(clean.text, /--- stdout ---/);
+    assert.doesNotMatch(clean.text, /--- stderr ---/);
+
     const pathGlob = await callTool(t, "search_workspace", { mode: "files", glob: "src/**/*.txt" });
     assert.match(pathGlob.text, /src\/demo\.txt/);
     const grepPathGlob = await callTool(t, "search_workspace", { mode: "grep", pattern: "GAMMA", glob: "src/**/*.txt" });
-    assert.match(grepPathGlob.text, /src\/demo\.txt:3:GAMMA/);
+    assert.match(grepPathGlob.text, /src\/demo\.txt\n3:GAMMA/);
+
+    const grepCtx = await callTool(t, "search_workspace", { mode: "grep", pattern: "GAMMA", context_lines: 1 });
+    assert.match(grepCtx.text, /src\/demo\.txt\n2-beta\n3:GAMMA\n4-beta/);
 
     const files = await callTool(t, "search_workspace", { mode: "files", glob: "*.txt" });
     assert.match(files.text, /src\/demo\.txt/);
 
     const grep = await callTool(t, "search_workspace", { mode: "grep", pattern: "GAM+A" });
-    assert.match(grep.text, /src\/demo\.txt:3:GAMMA/);
+    assert.match(grep.text, /src\/demo\.txt\n3:GAMMA/);
+  });
+
+  test("inspect_workspace, batch_read, and edit_files with verify work end to end", async () => {
+    const t = tokens.access_token;
+    await callTool(t, "write_file", { path: "package.json", content: '{"name":"demo-ws","scripts":{"check":"echo verified"}}\n' });
+    await callTool(t, "write_file", { path: "src/a.ts", content: "export const a = 1;\nexport const b = 2;\n" });
+    await callTool(t, "write_file", { path: "src/b.ts", content: "export const c = 3;\n" });
+
+    const inspect = await callTool(t, "inspect_workspace", { max_depth: 2 });
+    assert.equal(inspect.isError, false);
+    assert.match(inspect.text, /=== files \(max_depth=2\) ===/);
+    assert.match(inspect.text, /=== package\.json ===/);
+    assert.match(inspect.text, /"name":"demo-ws"/);
+
+    const batch = await callTool(t, "batch_read", {
+      operations: [
+        { type: "read", path: "src/a.ts" },
+        { type: "read", path: "src/does-not-exist.ts" },
+        { type: "files", glob: "src/*.ts" },
+        { type: "grep", pattern: "export const c", context_lines: 0 },
+      ],
+    });
+    assert.equal(batch.isError, false);
+    assert.match(batch.text, /=== \[1\] read src\/a\.ts ===[\s\S]*1\texport const a = 1;/);
+    assert.match(batch.text, /=== \[2\] read src\/does-not-exist\.ts ===[\s\S]*Error:/);
+    assert.match(batch.text, /=== \[3\] files ===[\s\S]*src\/a\.ts/);
+    assert.match(batch.text, /=== \[4\] grep \/export const c\/ ===[\s\S]*src\/b\.ts\n1:export const c = 3;/);
+
+    // Atomic abort: if edit #2 fails, edit #1 must NOT be written
+    const aborted = await callTool(t, "edit_files", {
+      edits: [
+        { path: "src/a.ts", old_str: "a = 1", new_str: "a = 10" },
+        { path: "src/b.ts", old_str: "does not exist", new_str: "nope" },
+      ],
+      verify: { command: "echo should-not-run" },
+    });
+    assert.equal(aborted.isError, true);
+    assert.match(aborted.text, /0 files modified/);
+    assert.doesNotMatch(aborted.text, /should-not-run/);
+    assert.equal(fs.readFileSync(path.join(workspace, "src/a.ts"), "utf8"), "export const a = 1;\nexport const b = 2;\n");
+
+    // Multi-hunk + multi-file edit + passing verify
+    const ok = await callTool(t, "edit_files", {
+      edits: [
+        { path: "src/a.ts", old_str: "a = 1", new_str: "a = 10" },
+        { path: "src/a.ts", old_str: "b = 2", new_str: "b = 20" },
+        { path: "src/b.ts", old_str: "c = 3", new_str: "c = 30" },
+      ],
+      verify: { command: "echo verify-ok" },
+    });
+    assert.equal(ok.isError, false);
+    assert.match(ok.text, /Applied 3 edits across 2 files/);
+    assert.match(ok.text, /--- verify ---[\s\S]*exit_code: 0[\s\S]*verify-ok/);
+    assert.equal(fs.readFileSync(path.join(workspace, "src/a.ts"), "utf8"), "export const a = 10;\nexport const b = 20;\n");
+    assert.equal(fs.readFileSync(path.join(workspace, "src/b.ts"), "utf8"), "export const c = 30;\n");
+
+    // Failing verify still preserves applied edits
+    const verifyFail = await callTool(t, "edit_files", {
+      edits: [{ path: "src/b.ts", old_str: "c = 30", new_str: "c = 31" }],
+      verify: { command: "echo test-failed >&2; exit 1" },
+    });
+    assert.equal(verifyFail.isError, false);
+    assert.match(verifyFail.text, /Applied 1 edit across 1 file/);
+    assert.match(verifyFail.text, /exit_code: 1[\s\S]*test-failed/);
+    assert.equal(fs.readFileSync(path.join(workspace, "src/b.ts"), "utf8"), "export const c = 31;\n");
   });
 
   test("POST /mcp compresses large responses (br and gzip) and handles concurrent calls", async () => {
@@ -403,6 +492,215 @@ describe("latch-mcp", () => {
     for (const r of parallel) {
       assert.equal(r.isError, false);
       assert.match(r.text, /1\thello latch-mcp performance/);
+    }
+  });
+});
+
+describe("latch-mcp security hardening", () => {
+  const TOTP_SECRET = "JBSWY3DPEHPK3PXP"; // standard RFC 4648 Base32 test secret
+  let secServer;
+  let secBase;
+  let secTmp;
+
+  before(async () => {
+    secTmp = fs.mkdtempSync(path.join(os.tmpdir(), "latch-mcp-sec-"));
+    const secWorkspace = path.join(secTmp, "workspace");
+    fs.mkdirSync(secWorkspace);
+    secServer = http.createServer();
+    await new Promise((r) => secServer.listen(0, "127.0.0.1", r));
+    secBase = `http://localhost:${secServer.address().port}`;
+    const app = createApp(
+      loadConfig({
+        PUBLIC_BASE_URL: secBase,
+        ADMIN_PASSPHRASE: PASSPHRASE,
+        ADMIN_TOTP_SECRET: TOTP_SECRET,
+        JWT_SECRET: randomBytes(48).toString("base64url"),
+        OAUTH_ALLOWED_REDIRECT_HOSTS: "*.google.com,localhost",
+        CORS_ALLOWED_ORIGINS: "https://allowed.example",
+        WORKSPACE_DIR: secWorkspace,
+        STATE_DIR: path.join(secTmp, "state"),
+      }),
+    );
+    secServer.on("request", app);
+  });
+
+  after(async () => {
+    await new Promise((r) => secServer.close(r));
+    fs.rmSync(secTmp, { recursive: true, force: true });
+  });
+
+  test("OAUTH_ALLOWED_REDIRECT_HOSTS blocks disallowed hosts and suffix bypasses", async () => {
+    for (const badUri of ["https://evil.example.com/cb", "https://evilgoogle.com/cb", "https://google.com/cb"]) {
+      const res = await fetch(`${secBase}/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ redirect_uris: [badUri], token_endpoint_auth_method: "none" }),
+      });
+      assert.equal(res.status, 400, badUri);
+      assert.equal((await res.json()).error, "invalid_redirect_uri");
+    }
+
+    const ok = await fetch(`${secBase}/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ redirect_uris: ["https://gemini.google.com/cb"], token_endpoint_auth_method: "none" }),
+    });
+    assert.equal(ok.status, 201);
+  });
+
+  test("CORS_ALLOWED_ORIGINS reflects allowed origins and omits disallowed ones", async () => {
+    const ok = await fetch(`${secBase}/mcp`, {
+      method: "OPTIONS",
+      headers: { origin: "https://allowed.example", "access-control-request-method": "POST" },
+    });
+    assert.equal(ok.status, 204);
+    assert.equal(ok.headers.get("access-control-allow-origin"), "https://allowed.example");
+
+    const blocked = await fetch(`${secBase}/mcp`, {
+      method: "OPTIONS",
+      headers: { origin: "https://evil.example", "access-control-request-method": "POST" },
+    });
+    assert.equal(blocked.status, 204);
+    assert.equal(blocked.headers.get("access-control-allow-origin"), null);
+  });
+
+  test("ADMIN_TOTP_SECRET requires valid TOTP, and POST /revoke invalidates tokens and clients immediately", async () => {
+    const reg = await (
+      await fetch(`${secBase}/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ redirect_uris: [REDIRECT_URI], token_endpoint_auth_method: "none" }),
+      })
+    ).json();
+
+    const verifier = b64url(randomBytes(32));
+    const challenge = b64url(createHash("sha256").update(verifier).digest());
+    const authParams = {
+      response_type: "code",
+      client_id: reg.client_id,
+      redirect_uri: REDIRECT_URI,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state: "st1",
+      resource: `${secBase}/mcp`,
+    };
+
+    // Consent page renders TOTP field
+    const getPage = await fetch(`${secBase}/authorize?${form(authParams)}`);
+    assert.equal(getPage.status, 200);
+    assert.match(await getPage.text(), /name="totp"/);
+
+    // Right passphrase + wrong TOTP is rejected
+    const badTotp = await fetch(`${secBase}/authorize`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: form({ ...authParams, passphrase: PASSPHRASE, totp: "000000" }),
+    });
+    assert.equal(badTotp.status, 401);
+
+    // Right passphrase + valid TOTP issues code -> mints tokens
+    const goodAuth = await fetch(`${secBase}/authorize`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: form({ ...authParams, passphrase: PASSPHRASE, totp: generateTotp(TOTP_SECRET) }),
+    });
+    assert.equal(goodAuth.status, 303);
+    const code = new URL(goodAuth.headers.get("location")).searchParams.get("code");
+
+    const tok = await (
+      await fetch(`${secBase}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: form({ grant_type: "authorization_code", code, client_id: reg.client_id, redirect_uri: REDIRECT_URI, code_verifier: verifier }),
+      })
+    ).json();
+    assert.ok(tok.access_token);
+
+    // Access token works on /mcp
+    const mcpCall = (token) =>
+      fetch(`${secBase}/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "mcp-protocol-version": "2025-06-18",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      });
+    assert.equal((await mcpCall(tok.access_token)).status, 200);
+
+    // RFC 7009 client token revocation kills that access token immediately
+    const revTok = await fetch(`${secBase}/revoke`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: form({ client_id: reg.client_id, token: tok.access_token }),
+    });
+    assert.equal(revTok.status, 200);
+    assert.equal((await mcpCall(tok.access_token)).status, 401);
+
+    // Refresh still works until client itself is revoked
+    const tok2 = await (
+      await fetch(`${secBase}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: form({ grant_type: "refresh_token", refresh_token: tok.refresh_token, client_id: reg.client_id }),
+      })
+    ).json();
+    assert.equal((await mcpCall(tok2.access_token)).status, 200);
+
+    // Admin client revocation kills both access and refresh tokens immediately
+    const revClient = await fetch(`${secBase}/revoke`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ passphrase: PASSPHRASE, totp: generateTotp(TOTP_SECRET), client_id: reg.client_id }),
+    });
+    assert.equal(revClient.status, 200);
+    assert.equal((await mcpCall(tok2.access_token)).status, 401);
+
+    // Uniform /token error for unknown vs invalid client (no client_id enumeration)
+    const unknownRes = await fetch(`${secBase}/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: form({ grant_type: "refresh_token", refresh_token: "x", client_id: "does-not-exist" }),
+    });
+    assert.equal(unknownRes.status, 401);
+    assert.equal((await unknownRes.json()).error_description, "Client authentication failed");
+  });
+
+  test("OAUTH_DISABLE_REGISTRATION=true disables POST /register and omits registration_endpoint", async () => {
+    const srv = http.createServer();
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const url = `http://localhost:${srv.address().port}`;
+    srv.on(
+      "request",
+      createApp(
+        loadConfig({
+          PUBLIC_BASE_URL: url,
+          ADMIN_PASSPHRASE: PASSPHRASE,
+          JWT_SECRET: randomBytes(48).toString("base64url"),
+          OAUTH_DISABLE_REGISTRATION: "true",
+          WORKSPACE_DIR: path.join(secTmp, "workspace"),
+          STATE_DIR: path.join(secTmp, "state-disabled"),
+        }),
+      ),
+    );
+    try {
+      const meta = await (await fetch(`${url}/.well-known/oauth-authorization-server`)).json();
+      assert.equal(meta.registration_endpoint, undefined);
+      assert.equal(meta.revocation_endpoint, `${url}/revoke`);
+
+      const reg = await fetch(`${url}/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ redirect_uris: [REDIRECT_URI], token_endpoint_auth_method: "none" }),
+      });
+      assert.equal(reg.status, 403);
+      assert.equal((await reg.json()).error, "registration_disabled");
+    } finally {
+      await new Promise((r) => srv.close(r));
     }
   });
 });

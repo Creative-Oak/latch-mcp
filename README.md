@@ -12,7 +12,7 @@ Connect cloud or desktop MCP clients (such as Gemini, Claude, or custom agents) 
 
 ## Features
 
-- **Five focused developer tools:** `run_shell`, `read_file`, `write_file`, `edit_file`, and `search_workspace`.
+- **Eight round-trip-optimized developer tools:** `inspect_workspace`, `batch_read`, `edit_files` (with optional `verify`), `run_shell`, `read_file`, `write_file`, `edit_file`, and `search_workspace`.
 - **Built-in OAuth 2.1 (PKCE S256):** Implements RFC 9728 protected resource metadata, RFC 8414 authorization server metadata, and RFC 7591 dynamic client registration — plus optional static client credentials.
 - **Stateless Streamable HTTP transport:** Every `POST /mcp` request is handled independently without session state, so container restarts and network drops never leave clients with dead sessions.
 - **Ready-to-use Ubuntu 24.04 sandbox:** Preinstalled with Node.js 22 LTS, `git`, `ripgrep`, `fd`, `jq`, `curl`, `build-essential`, `openssh-client`, and `tini`. Server secrets are automatically stripped from tool subprocess environments.
@@ -102,13 +102,16 @@ All relative paths resolve against `WORKSPACE_DIR` (default `/home/devagent/work
 
 | Tool | Parameters | Behavior |
 | --- | --- | --- |
-| `run_shell` | `command`, `cwd?`, `timeout_ms?` | Executes `/bin/bash -c "<command>"` as `devagent` (passwordless `sudo` available). Default timeout 60 s, max 120 s. Returns `exit_code`, `stdout`, and `stderr` with combined output truncated to ~32 KB (head and tail preserved). Kills the full process group (including `sudo` children) on timeout. |
+| `inspect_workspace` | `path?`, `max_depth?` | Single-call repo orientation: returns git branch/status/recent commits, bounded file tree (default depth 2), and key manifests/instructions (`AGENTS.md`, `CLAUDE.md`, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile`) under a ~32 KB budget. |
+| `batch_read` | `operations` | Runs 1–25 read-only operations (`read`, `files`, `grep`) concurrently in a single tool call, preserving order under a ~128 KB aggregate budget with per-item inline errors. |
+| `edit_files` | `edits`, `verify?` | Applies 1–50 exact edits across one or more files atomically (validated in memory first; zero files modified on any failure). Optionally runs a `verify` shell command after writing and returns both results in one turn. |
+| `run_shell` | `command`, `cwd?`, `timeout_ms?` | Executes `/bin/bash -c "<command>"` as `devagent` (passwordless `sudo` available). Default timeout 60 s, max 120 s. Returns `exit_code` and non-empty `stdout`/`stderr` truncated to ~32 KB (head and tail preserved). Kills the full process group (including `sudo` children) on timeout. |
 | `read_file` | `path`, `start_line?`, `end_line?` | Reads a UTF-8 text file with 1-based line numbers. Rejects binary files. Output is capped at ~64 KB and includes the next `start_line` to continue reading. |
 | `write_file` | `path`, `content` | Creates parent directories as needed and writes atomically (temporary file + rename), preserving the permissions of existing files. |
-| `edit_file` | `path`, `old_str`, `new_str` | Replaces a single exact occurrence of `old_str`. Fails (and lists matching line numbers) if `old_str` appears 0 times or more than once. |
-| `search_workspace` | `mode`, `path?`, `pattern?`, `max_depth?`, `glob?` | `mode="files"` lists files using `fd`/`rg` (respects `.gitignore`, skips `.git`, includes hidden files; capped at 1,000 files). `mode="grep"` searches file contents with `rg` and line numbers (capped at 200 matches). 30 s timeout. |
+| `edit_file` | `path`, `old_str`, `new_str` | Replaces a single exact occurrence of `old_str`. On mismatch or ambiguity, returns candidate snippets/line previews so clients can self-correct without an extra read turn. |
+| `search_workspace` | `mode`, `path?`, `pattern?`, `max_depth?`, `glob?`, `context_lines?` | `mode="files"` lists files using `fd`/`rg` (respects `.gitignore`, skips `.git`, includes hidden files; capped at 1,000 files). `mode="grep"` searches contents with `rg` grouped by filename, optional `context_lines` (0–10), and a 64 KB cap. 30 s timeout. |
 
-Server-only environment variables (`ADMIN_PASSPHRASE`, `JWT_SECRET`, `OAUTH_CLIENT_SECRET`, `NODE_ENV`, `PORT`, and `HOST`) are stripped from processes launched by `run_shell` and `search_workspace`.
+Server-only environment variables (`ADMIN_PASSPHRASE`, `ADMIN_TOTP_SECRET`, `JWT_SECRET`, `OAUTH_CLIENT_SECRET`, `NODE_ENV`, `PORT`, and `HOST`) are stripped from processes launched by `run_shell`, `edit_files`, and `search_workspace`.
 
 ## Configuration
 
@@ -116,7 +119,11 @@ Server-only environment variables (`ADMIN_PASSPHRASE`, `JWT_SECRET`, `OAUTH_CLIE
 | --- | --- | --- | --- |
 | `PUBLIC_BASE_URL` | Yes | — | Public HTTPS base URL (e.g. `https://latch-mcp.yourdomain.com`). `http://` is only permitted for `localhost`, `127.0.0.1`, or `[::1]`. Used as OAuth issuer and to construct the resource URL (`$PUBLIC_BASE_URL/mcp`). |
 | `ADMIN_PASSPHRASE` | Yes | — | Passphrase for the OAuth login page (minimum 12 characters). |
+| `ADMIN_TOTP_SECRET` | No | — | Optional Base32 secret (minimum 16 characters) to require a 6-digit RFC 6238 authenticator code on `/authorize` and admin `/revoke`. |
 | `JWT_SECRET` | Yes | — | HS256 signing key for access and refresh tokens (minimum 32 characters). Rotating this value revokes all active tokens. |
+| `OAUTH_ALLOWED_REDIRECT_HOSTS` | No | — | Optional comma-separated host allowlist for `/register` and `/authorize` (exact hosts or `*.domain.com` wildcards, e.g. `*.google.com,claude.ai,localhost`). Strongly recommended in production. |
+| `OAUTH_DISABLE_REGISTRATION` | No | `false` | Set to `true` to disable `POST /register` (and omit `registration_endpoint` from metadata) once your client is registered or when using `OAUTH_CLIENT_ID`. |
+| `CORS_ALLOWED_ORIGINS` | No | `*` | Optional comma-separated origin allowlist for CORS headers. |
 | `OAUTH_CLIENT_ID` | No | — | Pre-configured OAuth client ID (in addition to or instead of dynamic registration). |
 | `OAUTH_CLIENT_SECRET` | No | — | Secret for the pre-configured client (`client_secret_post` or `client_secret_basic`). Omit for a public client. |
 | `OAUTH_REDIRECT_URIS` | With `OAUTH_CLIENT_ID` | — | Comma-separated redirect URI allowlist for the pre-configured client. |
@@ -137,19 +144,20 @@ Server-only environment variables (`ADMIN_PASSPHRASE`, `JWT_SECRET`, `OAUTH_CLIE
 | `GET /health` | Unauthenticated liveness probe returning server name and version. |
 | `GET /.well-known/oauth-protected-resource` | RFC 9728 protected resource metadata (also served at `…/oauth-protected-resource/mcp`). |
 | `GET /.well-known/oauth-authorization-server` | RFC 8414 authorization server metadata. |
-| `POST /register` | RFC 7591 dynamic client registration. |
-| `GET /authorize`, `POST /authorize` | Passphrase consent page; issues single-use authorization codes (60 s TTL). |
+| `POST /register` | RFC 7591 dynamic client registration (can be disabled via `OAUTH_DISABLE_REGISTRATION=true`). |
+| `GET /authorize`, `POST /authorize` | Passphrase (+ optional TOTP) consent page; issues single-use authorization codes (60 s TTL). |
 | `POST /token` | Exchanges `authorization_code` (PKCE S256) or `refresh_token` grants for HS256 JWTs. |
-| `POST /mcp` | Stateless MCP Streamable HTTP endpoint (`Authorization: Bearer <access_token>`). Compresses responses ≥ 1 KB with `br` or `gzip` and logs JSON request timing (`method`, `tool`, `ms`, `bytes`, `wire_bytes`). |
+| `POST /revoke` | RFC 7009 token revocation, plus admin revocation (`passphrase` + `client_id` and optional `totp`) to immediately invalidate all tokens for a client. |
+| `POST /mcp` | Stateless MCP Streamable HTTP endpoint (`Authorization: Bearer <access_token>`). Compresses responses ≥ 1 KB with `br` or `gzip` and logs JSON request audit/timing (`client_id`, `ip`, `method`, `tool`, `ms`, `handler_ms`, `bytes`, `wire_bytes`). |
 | `GET /mcp`, `DELETE /mcp` | Return `405 Method Not Allowed` (after bearer check), as permitted by the MCP spec for stateless servers. |
 
 ### Security & token lifecycle
 
 - **PKCE:** Only `S256` is accepted (`code_verifier` must be 43–128 characters).
-- **Redirect URIs:** Must use `https://`, or `http://` on loopback (`localhost`, `127.0.0.1`, `[::1]`, any port, per RFC 8252). Unknown clients or unregistered redirect URIs render an error page and never redirect.
+- **Redirect URIs:** Must use `https://`, or `http://` on loopback (`localhost`, `127.0.0.1`, `[::1]`, any port, per RFC 8252). When `OAUTH_ALLOWED_REDIRECT_HOSTS` is set, only matching hosts/wildcards are accepted at registration and authorization. Unknown clients or unregistered redirect URIs render an error page and never redirect.
 - **Tokens:** Access tokens expire after **1 hour**; refresh tokens expire after **30 days** and rotate on every use (with a 30-second replay grace window for retried requests).
-- **Revocation:** Change `JWT_SECRET` and restart the server to invalidate all previously issued tokens immediately.
-- **Rate limits:** Failed logins are capped at 10 per IP and 50 globally per 15 minutes. Dynamic registrations are capped at 20 per IP and 200 globally per hour (maximum 200 stored dynamic clients).
+- **Revocation:** Revoke a single token or an entire client immediately via `POST /revoke` (every `/mcp` request verifies the client is still active and the token JTI is not revoked), or rotate `JWT_SECRET` and restart to invalidate all tokens globally.
+- **Rate limits:** Failed logins/admin revocations are capped at 10 per IP and 50 globally per 15 minutes. Failed `/token` attempts are capped at 30 per IP and 150 globally per 15 minutes. Dynamic registrations are capped at 20 per IP and 200 globally per hour (maximum 200 stored dynamic clients).
 
 ## Local Development
 

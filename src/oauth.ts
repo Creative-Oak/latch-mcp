@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import express, { type NextFunction, type Request, type RequestHandler, type Response } from "express";
@@ -16,6 +16,9 @@ const LOGIN_MAX_FAILURES_GLOBAL = 50;
 const REGISTER_WINDOW_MS = 60 * 60 * 1000;
 const REGISTER_MAX_PER_IP = 20;
 const REGISTER_MAX_GLOBAL = 200;
+const TOKEN_WINDOW_MS = 15 * 60 * 1000;
+const TOKEN_MAX_FAILURES_PER_IP = 30;
+const TOKEN_MAX_FAILURES_GLOBAL = 150;
 const MAX_REDIRECT_URIS = 10;
 const MAX_REDIRECT_URI_LENGTH = 2048;
 const SCOPE = "mcp";
@@ -81,6 +84,80 @@ export function pkceChallenge(verifier: string): string {
   return createHash("sha256").update(verifier, "ascii").digest("base64url");
 }
 
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function decodeBase32(input: string): Buffer {
+  const cleaned = input.toUpperCase().replace(/[\s-]+/g, "").replace(/=+$/, "");
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (const ch of cleaned) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx < 0) throw new Error("Invalid Base32 character");
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+/** RFC 6238 6-digit TOTP (HMAC-SHA1, 30 s step). */
+export function generateTotp(secretBase32: string, nowMs = Date.now(), stepOffset = 0): string {
+  const key = decodeBase32(secretBase32);
+  const counter = BigInt(Math.floor(nowMs / 1000 / 30) + stepOffset);
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(counter);
+  const digest = createHmac("sha1", key).update(msg).digest();
+  const offset = digest[digest.length - 1]! & 0x0f;
+  const binCode =
+    ((digest[offset]! & 0x7f) << 24) |
+    ((digest[offset + 1]! & 0xff) << 16) |
+    ((digest[offset + 2]! & 0xff) << 8) |
+    (digest[offset + 3]! & 0xff);
+  return String(binCode % 1_000_000).padStart(6, "0");
+}
+
+/** Verifies a 6-digit TOTP code with +/-1 time-step (+/-30 s) clock skew tolerance. */
+export function verifyTotp(secretBase32: string, code: string, nowMs = Date.now()): boolean {
+  const normalized = code.replace(/[\s-]+/g, "");
+  if (!/^\d{6}$/.test(normalized)) return false;
+  let matched = false;
+  for (const offset of [-1, 0, 1]) {
+    if (safeEqual(normalized, generateTotp(secretBase32, nowMs, offset))) matched = true;
+  }
+  return matched;
+}
+
+/** Applies CORS headers respecting an optional origin allowlist (empty = '*'). Returns true if OPTIONS was answered. */
+export function applyCorsHeaders(
+  req: Request,
+  res: Response,
+  allowedOrigins: string[],
+  opts: { methods: string; headers: string; exposeHeaders?: string },
+): boolean {
+  if (allowedOrigins.length === 0) {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+  } else {
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin.replace(/\/+$/, "") : "";
+    if (origin && allowedOrigins.includes(origin)) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.append("Vary", "Origin");
+    }
+  }
+  res.setHeader("Access-Control-Allow-Methods", opts.methods);
+  res.setHeader("Access-Control-Allow-Headers", opts.headers);
+  if (opts.exposeHeaders) res.setHeader("Access-Control-Expose-Headers", opts.exposeHeaders);
+  res.setHeader("Access-Control-Max-Age", "600");
+  if (req.method === "OPTIONS") {
+    res.sendStatus(204);
+    return true;
+  }
+  return false;
+}
+
 function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }
@@ -104,6 +181,30 @@ function isAcceptableRedirectUri(uri: string): boolean {
   if (u.hash) return false;
   if (u.protocol === "https:") return true;
   return u.protocol === "http:" && isLoopbackHost(u.hostname);
+}
+
+/** Checks a redirect URI's host against an optional allowlist (exact hosts or `*.domain.com` wildcards). */
+function isAllowedRedirectHost(uri: string, allowedHosts: string[]): boolean {
+  if (allowedHosts.length === 0) return true;
+  let u: URL;
+  try {
+    u = new URL(uri);
+  } catch {
+    return false;
+  }
+  const hostname = u.hostname.toLowerCase();
+  const host = u.host.toLowerCase();
+  for (const pattern of allowedHosts) {
+    if (pattern.startsWith("*.")) {
+      const suffix = pattern.slice(1); // includes leading dot
+      if (hostname.endsWith(suffix) && hostname.length > suffix.length) return true;
+    } else if (pattern.includes(":") && !pattern.startsWith("[")) {
+      if (host === pattern) return true;
+    } else if (hostname === pattern) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Exact match, except loopback http redirect URIs may use any port (RFC 8252 §7.3). */
@@ -178,6 +279,12 @@ class ClientStore {
     this.save();
   }
 
+  delete(id: string): boolean {
+    const existed = this.clients.delete(id);
+    if (existed) this.save();
+    return existed;
+  }
+
   private load(): void {
     try {
       const raw = JSON.parse(fs.readFileSync(this.file, "utf8")) as Client[];
@@ -234,6 +341,7 @@ function renderLoginPage(opts: {
   params: AuthorizeParams;
   clientName: string;
   redirectHost: string;
+  requireTotp?: boolean;
   error?: string;
 }): string {
   const hidden = Object.entries(opts.params)
@@ -271,9 +379,10 @@ function renderLoginPage(opts: {
     code { font-family: var(--mono); font-size: .875em; color: var(--ink); }
     hr { border: 0; border-top: 1px solid var(--rule); margin: 1.5rem 0; }
     label { display: block; font-family: var(--sans); font-weight: 600; margin-bottom: .375rem; }
-    input[type=password] { width: 100%; padding: .625rem .75rem; font: 1rem var(--mono); color: var(--ink);
+    label + input { margin-bottom: .75rem; }
+    input[type=password], input[type=text] { width: 100%; padding: .625rem .75rem; font: 1rem var(--mono); color: var(--ink);
              background: var(--raised); border: 1px solid var(--ink); }
-    input[type=password][aria-invalid=true] { border-width: 2px; border-color: var(--error); }
+    input[aria-invalid=true] { border-width: 2px; border-color: var(--error); }
     input:focus-visible, button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
     button { margin-top: 1rem; width: 100%; padding: .75rem 1rem; font: 600 1rem var(--sans); cursor: pointer;
              background: var(--ink); color: var(--paper); border: 2px solid var(--ink);
@@ -294,6 +403,7 @@ function renderLoginPage(opts: {
         ${hidden}
         <label for="passphrase">Admin passphrase</label>
         <input id="passphrase" name="passphrase" type="password" required autofocus${opts.error ? ' aria-invalid="true" aria-describedby="err"' : ""}>
+        ${opts.requireTotp ? `<label for="totp">Authenticator code (6 digits)</label>\n        <input id="totp" name="totp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required${opts.error ? ' aria-invalid="true" aria-describedby="err"' : ""}>` : ""}
         ${error.replace('class="error"', 'id="err" class="error"')}
         <button type="submit">Authorize</button>
     </form>
@@ -328,12 +438,15 @@ export function createOAuth(config: Config): OAuth {
   type TokenResponse = Awaited<ReturnType<typeof mintTokens>>;
   // jti -> expiry (ms); `response` is kept only during the reuse grace window
   const usedRefreshJtis = new Map<string, { expiresAt: number; reuseUntil: number; response?: Promise<TokenResponse> }>();
+  const revokedJtis = new Map<string, number>();
   const loginLimiter = new WindowLimiter(LOGIN_MAX_FAILURES_PER_IP, LOGIN_MAX_FAILURES_GLOBAL, LOGIN_WINDOW_MS);
   const registerLimiter = new WindowLimiter(REGISTER_MAX_PER_IP, REGISTER_MAX_GLOBAL, REGISTER_WINDOW_MS);
+  const tokenLimiter = new WindowLimiter(TOKEN_MAX_FAILURES_PER_IP, TOKEN_MAX_FAILURES_GLOBAL, TOKEN_WINDOW_MS);
 
   const sweep = setInterval(() => {
     const now = Date.now();
     for (const [k, v] of codes) if (v.expiresAt <= now) codes.delete(k);
+    for (const [k, exp] of revokedJtis) if (exp <= now) revokedJtis.delete(k);
     for (const [k, used] of usedRefreshJtis) {
       if (used.expiresAt <= now) usedRefreshJtis.delete(k);
       else if (used.reuseUntil <= now) delete used.response;
@@ -372,13 +485,14 @@ export function createOAuth(config: Config): OAuth {
   });
   const formAndJson = [express.urlencoded({ extended: false, limit: "64kb" }), express.json({ limit: "64kb" })];
 
-  // CORS for metadata, registration and token endpoints (browser-based MCP clients need it).
+  // CORS for metadata, registration, token and revocation endpoints (browser-based MCP clients need it).
   const cors: RequestHandler = (req, res, next) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version");
-    if (req.method === "OPTIONS") {
-      res.sendStatus(204);
+    if (
+      applyCorsHeaders(req, res, config.corsAllowedOrigins, {
+        methods: "GET, POST, OPTIONS",
+        headers: "Authorization, Content-Type, MCP-Protocol-Version",
+      })
+    ) {
       return;
     }
     next();
@@ -397,7 +511,8 @@ export function createOAuth(config: Config): OAuth {
     issuer,
     authorization_endpoint: `${issuer}/authorize`,
     token_endpoint: `${issuer}/token`,
-    registration_endpoint: `${issuer}/register`,
+    revocation_endpoint: `${issuer}/revoke`,
+    ...(config.oauthDisableRegistration ? {} : { registration_endpoint: `${issuer}/register` }),
     response_types_supported: ["code"],
     grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
@@ -414,9 +529,13 @@ export function createOAuth(config: Config): OAuth {
 
   // ----- dynamic client registration (RFC 7591) -----
 
-  router.options(["/register", "/token"], cors);
+  router.options(["/register", "/token", "/revoke"], cors);
 
   router.post("/register", cors, ...formAndJson, (req: Request, res: Response) => {
+    if (config.oauthDisableRegistration) {
+      res.status(403).json({ error: "registration_disabled", error_description: "Dynamic client registration is disabled" });
+      return;
+    }
     const ip = req.ip ?? "unknown";
     if (registerLimiter.blocked(ip)) {
       res.status(429).setHeader("Retry-After", "3600").json({ error: "too_many_requests", error_description: "Too many registrations. Try again later." });
@@ -442,6 +561,14 @@ export function createOAuth(config: Config): OAuth {
       res.status(400).json({
         error: "invalid_redirect_uri",
         error_description: `Redirect URI not allowed (use https, or http on localhost): ${bad}`,
+      });
+      return;
+    }
+    const disallowedHost = (redirectUris as string[]).find((u) => !isAllowedRedirectHost(u, config.oauthAllowedRedirectHosts));
+    if (disallowedHost) {
+      res.status(400).json({
+        error: "invalid_redirect_uri",
+        error_description: "Redirect URI host is not in OAUTH_ALLOWED_REDIRECT_HOSTS",
       });
       return;
     }
@@ -507,6 +634,9 @@ export function createOAuth(config: Config): OAuth {
     }
     if (!client.redirect_uris.some((r) => redirectUriMatches(r, redirectUri))) {
       throw new OAuthError("invalid_request", "redirect_uri is not registered for this client");
+    }
+    if (!isAllowedRedirectHost(redirectUri, config.oauthAllowedRedirectHosts)) {
+      throw new OAuthError("invalid_request", "redirect_uri host is not allowed");
     }
     return { client, redirectUri };
   }
@@ -576,6 +706,7 @@ export function createOAuth(config: Config): OAuth {
         params,
         clientName: client.client_name || "An MCP client",
         redirectHost: new URL(redirectUri).host,
+        requireTotp: Boolean(config.adminTotpSecret),
         error,
       });
 
@@ -590,11 +721,16 @@ export function createOAuth(config: Config): OAuth {
       res.status(429).type("html").send(page("Too many failed attempts. Wait 15 minutes and try again."));
       return;
     }
-    const passphrase = str((req.body as Record<string, unknown>)?.passphrase);
-    if (!safeEqual(passphrase, config.adminPassphrase)) {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const passOk = safeEqual(str(body.passphrase), config.adminPassphrase);
+    const totpOk = config.adminTotpSecret ? verifyTotp(config.adminTotpSecret, str(body.totp)) : true;
+    if (!passOk || !totpOk) {
       loginLimiter.hit(ip);
       logEvent("login_failed", { client_id: client.client_id, ip });
-      res.status(401).type("html").send(page("Wrong passphrase."));
+      res
+        .status(401)
+        .type("html")
+        .send(page(config.adminTotpSecret ? "Invalid passphrase or authenticator code." : "Wrong passphrase."));
       return;
     }
 
@@ -640,13 +776,13 @@ export function createOAuth(config: Config): OAuth {
       usedBasic = true;
     }
     const client = clientId ? clients.get(clientId) : undefined;
-    if (!client) throw new OAuthError("invalid_client", "Unknown client", 401);
+    if (!client) throw new OAuthError("invalid_client", "Client authentication failed", 401);
     if (client.client_secret) {
       if (!clientSecret || !safeEqual(clientSecret, client.client_secret)) {
         throw new OAuthError("invalid_client", "Client authentication failed", 401);
       }
     } else if (usedBasic && clientSecret) {
-      throw new OAuthError("invalid_client", "Public client must not send a secret", 401);
+      throw new OAuthError("invalid_client", "Client authentication failed", 401);
     }
     return client;
   }
@@ -683,6 +819,11 @@ export function createOAuth(config: Config): OAuth {
   router.post("/token", cors, ...formAndJson, async (req: Request, res: Response) => {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Pragma", "no-cache");
+    const ip = req.ip ?? "unknown";
+    if (tokenLimiter.blocked(ip)) {
+      res.status(429).setHeader("Retry-After", "900").json({ error: "too_many_requests", error_description: "Too many failed token attempts. Try again later." });
+      return;
+    }
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
       const grantType = str(body.grant_type);
@@ -725,6 +866,9 @@ export function createOAuth(config: Config): OAuth {
       if (payload.typ !== "refresh" || payload.client_id !== client.client_id || !payload.jti) {
         throw new OAuthError("invalid_grant", "Refresh token was not issued to this client");
       }
+      if (revokedJtis.has(payload.jti)) {
+        throw new OAuthError("invalid_grant", "Refresh token has been revoked");
+      }
       const used = usedRefreshJtis.get(payload.jti);
       if (used) {
         if (!used.response || used.reuseUntil <= Date.now()) throw new OAuthError("invalid_grant", "Refresh token already used");
@@ -738,11 +882,94 @@ export function createOAuth(config: Config): OAuth {
       logEvent("token", { grant_type: grantType, client_id: client.client_id });
     } catch (err) {
       if (err instanceof OAuthError) {
+        tokenLimiter.hit(ip);
         if (err.status === 401) res.setHeader("WWW-Authenticate", 'Basic realm="latch-mcp"');
         res.status(err.status).json({ error: err.error, error_description: err.description });
         return;
       }
       console.error("[oauth] token endpoint error", err);
+      res.status(500).json({ error: "server_error" });
+    }
+  });
+
+  // ----- revocation endpoint (RFC 7009 + admin client revocation) -----
+
+  async function revokeJwt(token: string, expectedClientId?: string): Promise<string | undefined> {
+    for (const audience of [resourceUrl, `${issuer}/token`]) {
+      try {
+        const { payload } = await jwtVerify(token, secret, { issuer, audience, algorithms: ["HS256"] });
+        if (expectedClientId && payload.client_id !== expectedClientId) return undefined;
+        if (typeof payload.jti === "string") {
+          revokedJtis.set(payload.jti, (payload.exp ?? Math.floor(Date.now() / 1000) + ACCESS_TOKEN_TTL_S) * 1000);
+          return typeof payload.client_id === "string" ? payload.client_id : undefined;
+        }
+      } catch {
+        // try next audience or ignore invalid token per RFC 7009 §2.2
+      }
+    }
+    return undefined;
+  }
+
+  router.post("/revoke", cors, ...formAndJson, async (req: Request, res: Response) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
+    const ip = req.ip ?? "unknown";
+    const body = (req.body ?? {}) as Record<string, unknown>;
+
+    // Admin mode: passphrase (+ optional TOTP) revokes an entire client_id or a token immediately.
+    if (typeof body.passphrase === "string") {
+      if (loginLimiter.blocked(ip)) {
+        res.status(429).setHeader("Retry-After", "900").json({ error: "too_many_requests", error_description: "Too many failed attempts. Wait 15 minutes and try again." });
+        return;
+      }
+      const passOk = safeEqual(body.passphrase, config.adminPassphrase);
+      const totpOk = config.adminTotpSecret ? verifyTotp(config.adminTotpSecret, str(body.totp)) : true;
+      if (!passOk || !totpOk) {
+        loginLimiter.hit(ip);
+        logEvent("revoke_failed", { ip });
+        res.status(401).json({ error: "unauthorized", error_description: "Admin authentication failed" });
+        return;
+      }
+      const targetClientId = str(body.client_id);
+      const token = str(body.token);
+      if (!targetClientId && !token) {
+        res.status(400).json({ error: "invalid_request", error_description: "Provide client_id or token to revoke" });
+        return;
+      }
+      let clientRevoked = false;
+      if (targetClientId) {
+        clientRevoked = clients.delete(targetClientId);
+        logEvent("client_revoked", { client_id: targetClientId, existed: clientRevoked, ip });
+      }
+      if (token) {
+        const cid = await revokeJwt(token);
+        logEvent("token_revoked", { client_id: cid, admin: true, ip });
+      }
+      res.json({ revoked: true, ...(targetClientId ? { client_id: targetClientId, client_existed: clientRevoked } : {}) });
+      return;
+    }
+
+    // Standard RFC 7009 client token revocation.
+    if (tokenLimiter.blocked(ip)) {
+      res.status(429).setHeader("Retry-After", "900").json({ error: "too_many_requests", error_description: "Too many failed attempts. Try again later." });
+      return;
+    }
+    try {
+      const client = authenticateClient(req);
+      const token = str(body.token);
+      if (token) {
+        await revokeJwt(token, client.client_id);
+        logEvent("token_revoked", { client_id: client.client_id, ip });
+      }
+      res.status(200).json({});
+    } catch (err) {
+      if (err instanceof OAuthError) {
+        tokenLimiter.hit(ip);
+        if (err.status === 401) res.setHeader("WWW-Authenticate", 'Basic realm="latch-mcp"');
+        res.status(err.status).json({ error: err.error, error_description: err.description });
+        return;
+      }
+      console.error("[oauth] revoke endpoint error", err);
       res.status(500).json({ error: "server_error" });
     }
   });
@@ -760,7 +987,16 @@ export function createOAuth(config: Config): OAuth {
     }
     try {
       const { payload } = await jwtVerify(match[1]!.trim(), secret, { issuer, audience: resourceUrl, algorithms: ["HS256"] });
-      if (payload.typ !== "access") throw new Error("not an access token");
+      const clientId = typeof payload.client_id === "string" ? payload.client_id : "";
+      if (
+        payload.typ !== "access" ||
+        !clientId ||
+        !clients.get(clientId) ||
+        (typeof payload.jti === "string" && revokedJtis.has(payload.jti))
+      ) {
+        throw new Error("token invalid or revoked");
+      }
+      res.locals.oauthClientId = clientId;
       next();
     } catch {
       res.setHeader("WWW-Authenticate", challenge(', error="invalid_token", error_description="The access token is invalid or expired"'));
