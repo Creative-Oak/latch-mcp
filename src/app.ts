@@ -4,7 +4,7 @@ import express, { type Request as ExpressRequest, type Response as ExpressRespon
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { Config } from "./config.js";
-import { applyCorsHeaders, createOAuth } from "./oauth.js";
+import { applyCorsHeaders, clientIp, createOAuth } from "./oauth.js";
 import { createToolRegistrar } from "./tools.js";
 
 export const SERVER_NAME = "latch-mcp";
@@ -147,7 +147,7 @@ export function createApp(config: Config): express.Express {
           at: new Date().toISOString(),
           mcp: "request",
           client_id: typeof res.locals.oauthClientId === "string" ? res.locals.oauthClientId : undefined,
-          ip: req.ip,
+          ip: clientIp(req, config),
           ...rpcInfo,
           status,
           ms: Number((performance.now() - reqStart).toFixed(2)),

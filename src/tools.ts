@@ -10,7 +10,7 @@ import { z } from "zod";
 const OUTPUT_LIMIT = 32 * 1024; // combined stdout + stderr returned to the model
 const CAPTURE_LIMIT = OUTPUT_LIMIT; // head and tail kept per stream while the process runs
 const DEFAULT_TIMEOUT_MS = 60_000;
-const MAX_TIMEOUT_MS = 120_000;
+const MAX_TIMEOUT_MS = 90_000; // stays below Cloudflare's 100 s origin read timeout (with kill/flush headroom)
 const READ_FILE_LIMIT = 64 * 1024; // max bytes of numbered output from read_file
 const BATCH_READ_LIMIT = 128 * 1024; // aggregate byte budget for batch_read
 const INSPECT_LIMIT = 32 * 1024; // aggregate byte budget for inspect_workspace

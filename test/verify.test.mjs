@@ -717,6 +717,7 @@ describe("latch-mcp security hardening", () => {
           ADMIN_PASSPHRASE: PASSPHRASE,
           JWT_SECRET: randomBytes(48).toString("base64url"),
           TRUST_PROXY: "2",
+          TRUST_CF_CONNECTING_IP: "true",
           WORKSPACE_DIR: path.join(secTmp, "workspace"),
           STATE_DIR: path.join(secTmp, "state-hsts"),
         }),
@@ -729,7 +730,9 @@ describe("latch-mcp security hardening", () => {
 
       let saw429 = false;
       for (let i = 0; i < 62; i++) {
-        const res = await fetch(`${url}/authorize?client_id=missing`);
+        const res = await fetch(`${url}/authorize?client_id=missing`, {
+          headers: { "cf-connecting-ip": "203.0.113.10" },
+        });
         if (res.status === 429) {
           saw429 = true;
           assert.equal(res.headers.get("retry-after"), "900");
@@ -738,6 +741,12 @@ describe("latch-mcp security hardening", () => {
         assert.equal(res.status, 400);
       }
       assert.equal(saw429, true, "expected GET /authorize to return 429 after 60 requests");
+
+      // A distinct CF-Connecting-IP gets its own per-IP rate-limit bucket
+      const otherIp = await fetch(`${url}/authorize?client_id=missing`, {
+        headers: { "cf-connecting-ip": "203.0.113.11" },
+      });
+      assert.equal(otherIp.status, 400);
     } finally {
       await new Promise((r) => srv.close(r));
     }

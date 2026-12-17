@@ -15,6 +15,7 @@ export interface Config {
   oauthDisableRegistration: boolean;
   corsAllowedOrigins: string[];
   trustProxy: number;
+  trustCfConnectingIp: boolean;
   workspaceDir: string;
   stateDir: string;
 }
@@ -83,6 +84,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     oauthDisableRegistration: parseBool(env.OAUTH_DISABLE_REGISTRATION),
     corsAllowedOrigins: parseList(env.CORS_ALLOWED_ORIGINS).map((o) => o.replace(/\/+$/, "")),
     trustProxy,
+    trustCfConnectingIp: parseBool(env.TRUST_CF_CONNECTING_IP),
     workspaceDir: env.WORKSPACE_DIR?.trim() || path.join(home, "workspace"),
     stateDir: env.STATE_DIR?.trim() || path.join(home, ".latch-mcp"),
   };

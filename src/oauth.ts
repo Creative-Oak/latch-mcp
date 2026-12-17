@@ -134,6 +134,16 @@ export function verifyTotp(secretBase32: string, code: string, nowMs = Date.now(
   return matched;
 }
 
+/** Returns the real client IP, honoring CF-Connecting-IP only when TRUST_CF_CONNECTING_IP=true. */
+export function clientIp(req: Request, config: Config): string {
+  if (config.trustCfConnectingIp) {
+    const cf = req.headers["cf-connecting-ip"];
+    const val = Array.isArray(cf) ? cf[0] : cf;
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return req.ip ?? "unknown";
+}
+
 /** Applies CORS headers respecting an optional origin allowlist (empty = '*'). Returns true if OPTIONS was answered. */
 export function applyCorsHeaders(
   req: Request,
@@ -480,7 +490,7 @@ export function createOAuth(config: Config): OAuth {
           grant_type: str(reqBody.grant_type) || undefined,
           client_id: str(reqBody.client_id) || undefined,
           basic_auth: /^Basic\s/i.test(req.headers.authorization ?? "") || undefined,
-          ip: req.ip,
+          ip: clientIp(req, config),
         });
       }
       return json(body);
@@ -540,7 +550,7 @@ export function createOAuth(config: Config): OAuth {
       res.status(403).json({ error: "registration_disabled", error_description: "Dynamic client registration is disabled" });
       return;
     }
-    const ip = req.ip ?? "unknown";
+    const ip = clientIp(req, config);
     if (registerLimiter.blocked(ip)) {
       res.status(429).setHeader("Retry-After", "3600").json({ error: "too_many_requests", error_description: "Too many registrations. Try again later." });
       return;
@@ -685,7 +695,7 @@ export function createOAuth(config: Config): OAuth {
     securePageHeaders(res);
 
     if (req.method === "GET") {
-      const ip = req.ip ?? "unknown";
+      const ip = clientIp(req, config);
       if (authorizeGetLimiter.blocked(ip)) {
         logEvent("authorize_rate_limited", { ip });
         res.status(429).setHeader("Retry-After", "900").type("html").send(renderErrorPage("Too many authorization requests. Wait 15 minutes and try again."));
@@ -729,7 +739,7 @@ export function createOAuth(config: Config): OAuth {
       return;
     }
 
-    const ip = req.ip ?? "unknown";
+    const ip = clientIp(req, config);
     if (loginLimiter.blocked(ip)) {
       logEvent("login_rate_limited", { client_id: client.client_id, ip });
       res.status(429).type("html").send(page("Too many failed attempts. Wait 15 minutes and try again."));
@@ -833,7 +843,7 @@ export function createOAuth(config: Config): OAuth {
   router.post("/token", cors, ...formAndJson, async (req: Request, res: Response) => {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Pragma", "no-cache");
-    const ip = req.ip ?? "unknown";
+    const ip = clientIp(req, config);
     if (tokenLimiter.blocked(ip)) {
       res.status(429).setHeader("Retry-After", "900").json({ error: "too_many_requests", error_description: "Too many failed token attempts. Try again later." });
       return;
@@ -927,7 +937,7 @@ export function createOAuth(config: Config): OAuth {
   router.post("/revoke", cors, ...formAndJson, async (req: Request, res: Response) => {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Pragma", "no-cache");
-    const ip = req.ip ?? "unknown";
+    const ip = clientIp(req, config);
     const body = (req.body ?? {}) as Record<string, unknown>;
 
     // Admin mode: passphrase (+ optional TOTP) revokes an entire client_id or a token immediately.
