@@ -18,6 +18,8 @@ Connect cloud or desktop MCP clients (such as Gemini, Claude, or custom agents) 
 > - Lock down `OAUTH_ALLOWED_REDIRECT_HOSTS` (and set `OAUTH_DISABLE_REGISTRATION=true` once your client is connected).
 > - Always serve `latch-mcp` behind HTTPS, and never mount sensitive host directories or the Docker socket into the container unless you explicitly trust the agent with them.
 
+**Contents:** [Features](#features) · [Quick Start](#quick-start) · [Production Hardening](#production-hardening) · [Connecting a Client](#connecting-an-mcp-client) · [Coolify](#deploying-on-coolify) · [Storage](#persistent-storage) · [Tools](#available-tools) · [Configuration](#configuration) · [Git Access](#using-github-and-forgejo--gitea) · [Troubleshooting](#troubleshooting) · [OAuth Details](#architecture--oauth-details) · [Development](#local-development)
+
 ## Features
 
 - **Eight round-trip-optimized developer tools:** `inspect_workspace`, `batch_read`, `edit_files` (with optional `verify`), `run_shell`, `read_file`, `write_file`, `edit_file`, and `search_workspace` — designed to minimize LLM turns and serialized MCP round-trips.
@@ -41,6 +43,14 @@ openssl rand -base64 48   # paste into JWT_SECRET
 Set `PUBLIC_BASE_URL` in `.env` to the public HTTPS URL where the server will be reachable (for example, `https://latch-mcp.yourdomain.com`, without a trailing slash).
 
 ### 2. Build and run with Docker
+
+With Docker Compose (uses the included [`docker-compose.yml`](docker-compose.yml)):
+
+```sh
+docker compose up -d --build
+```
+
+Or with plain Docker:
 
 ```sh
 docker build -t latch-mcp .
@@ -97,6 +107,50 @@ Configure your remote MCP client with:
 - **Authentication:** OAuth 2.1
 
 When the client connects, it receives a `401` challenge pointing to `/.well-known/oauth-protected-resource`, discovers the OAuth endpoints automatically, registers itself via `POST /register`, and opens the `/authorize` consent page in your browser. Verify the client name and redirect host shown on the page, then enter your `ADMIN_PASSPHRASE` (and 6-digit TOTP code if configured).
+
+### How the connection works
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as MCP client
+    participant L as latch-mcp
+    participant U as You (browser)
+
+    C->>L: POST /mcp (no token)
+    L-->>C: 401 + WWW-Authenticate: resource_metadata
+    C->>L: GET /.well-known/oauth-protected-resource
+    C->>L: GET /.well-known/oauth-authorization-server
+    C->>L: POST /register (redirect_uris)
+    L-->>C: client_id
+    C->>U: Open /authorize (PKCE S256 challenge)
+    U->>L: Passphrase (+ TOTP)
+    L-->>C: Redirect with one-time code (60 s)
+    C->>L: POST /token (code + code_verifier)
+    L-->>C: Access token (1 h) + refresh token (30 d)
+    C->>L: POST /mcp (Bearer token): tool calls
+```
+
+The client repeats steps 3–6 only on first connect. After that it refreshes tokens with `POST /token` and never needs the browser again, unless the client is revoked, its registration is lost, or `JWT_SECRET` changes.
+
+### Gemini
+
+`latch-mcp` is tested with Gemini.
+
+1. Allow Google's OAuth redirect hosts before you connect:
+   ```sh
+   OAUTH_ALLOWED_REDIRECT_HOSTS=oauth-redirect.googleusercontent.com,oauth-redirect-sandbox.googleusercontent.com,oauth-redirect-test.googleusercontent.com
+   ```
+2. Add a custom MCP server in Gemini with the server URL `https://latch-mcp.yourdomain.com/mcp`.
+3. Gemini opens the `latch-mcp` consent page. Check that the redirect host is a `googleusercontent.com` host, then sign in with your passphrase (and TOTP code).
+4. Set `OAUTH_DISABLE_REGISTRATION=true` and redeploy. The existing registration stays valid.
+5. Add the instructions from the [speed tip below](#tip-getting-the-fastest-results-from-cloud-clients-eg-gemini) to your Gem or system prompt.
+
+Gemini calls the server from Google's servers, so it does not need CORS. You can set `CORS_ALLOWED_ORIGINS` to a non-wildcard value.
+
+### Other clients
+
+Any client that supports Streamable HTTP and OAuth 2.1 with dynamic client registration should work, but only Gemini is tested. Add the client's OAuth redirect host to `OAUTH_ALLOWED_REDIRECT_HOSTS`. If the connection fails, the consent page or the server log shows the rejected host (see [Troubleshooting](#troubleshooting)).
 
 ### Using a pre-configured (static) OAuth client
 
@@ -161,31 +215,65 @@ Server-only environment variables (`ADMIN_PASSPHRASE`, `ADMIN_TOTP_SECRET`, `JWT
 
 ## Configuration
 
-| Variable | Required | Default | Description |
-| --- | --- | --- | --- |
-| `PUBLIC_BASE_URL` | Yes | — | Public HTTPS base URL (e.g. `https://latch-mcp.yourdomain.com`). `http://` is only permitted for `localhost`, `127.0.0.1`, or `[::1]`. Used as OAuth issuer and to construct the resource URL (`$PUBLIC_BASE_URL/mcp`). |
-| `ADMIN_PASSPHRASE` | Yes | — | Passphrase for the OAuth login page (minimum 12 characters). |
-| `ADMIN_TOTP_SECRET` | No | — | Optional Base32 secret (minimum 16 characters) to require a 6-digit RFC 6238 authenticator code on `/authorize` and admin `/revoke`. |
-| `JWT_SECRET` | Yes | — | HS256 signing key for access and refresh tokens (minimum 32 characters). Rotating this value revokes all active tokens. |
-| `OAUTH_ALLOWED_REDIRECT_HOSTS` | No | — | Optional comma-separated host allowlist for `/register` and `/authorize` (exact hosts or `*.domain.com` wildcards, e.g. `oauth-redirect.googleusercontent.com,claude.ai,localhost`). Strongly recommended in production. |
-| `OAUTH_DISABLE_REGISTRATION` | No | `false` | Set to `true` to disable `POST /register` (and omit `registration_endpoint` from metadata) once your client is registered or when using `OAUTH_CLIENT_ID`. |
-| `CORS_ALLOWED_ORIGINS` | No | `*` | Optional comma-separated origin allowlist for CORS headers (adds `Vary: Origin` and drops `*`). |
-| `TRUST_PROXY` | No | `1` | Number of reverse-proxy hops (`0`–`10`) trusted for `req.ip` rate limiting and audit logs (e.g. `1` for Traefik/Coolify, `2` for Cloudflare → Traefik). |
-| `TRUST_CF_CONNECTING_IP` | No | `false` | Set to `true` **only** when your firewall restricts ports 80/443 strictly to Cloudflare IPs; reads `CF-Connecting-IP` for accurate per-IP rate limiting and audit logs behind Cloudflare. |
-| `OAUTH_CLIENT_ID` | No | — | Pre-configured OAuth client ID (in addition to or instead of dynamic registration). |
-| `OAUTH_CLIENT_SECRET` | No | — | Secret for the pre-configured client (`client_secret_post` or `client_secret_basic`). Omit for a public client. |
-| `OAUTH_REDIRECT_URIS` | With `OAUTH_CLIENT_ID` | — | Comma-separated redirect URI allowlist for the pre-configured client. |
-| `PORT` | No | `8787` | Port the HTTP server listens on. |
-| `HOST` | No | `0.0.0.0` | Network interface to bind. |
-| `WORKSPACE_DIR` | No | `/home/devagent/workspace` (`~/workspace` locally) | Default working directory and base for relative tool paths. |
-| `STATE_DIR` | No | `/home/devagent/.latch-mcp` (`~/.latch-mcp` locally) | Directory where dynamically registered OAuth clients are stored. |
-| `GITHUB_TOKEN` / `GH_TOKEN` | No | — | GitHub personal access token (prefer a fine-grained PAT scoped to specific repos). Authenticates both `git` over HTTPS and the preinstalled `gh` CLI without writing credentials to disk. |
-| `GITHUB_HOST` | No | `github.com` | Hostname for GitHub Enterprise Server when using `GITHUB_TOKEN` / `GH_TOKEN`. |
-| `GIT_USER_NAME` | No | — | Sets `git config --global user.name` at container startup. |
-| `GIT_USER_EMAIL` | No | — | Sets `git config --global user.email` at container startup. |
-| `FORGEJO_URL` | No | — | Forgejo or Gitea base URL (e.g. `https://git.example.com`). When paired with `FORGEJO_TOKEN`, configures a `git` credential helper for HTTPS remotes on that host. |
-| `FORGEJO_TOKEN` | No | — | Forgejo/Gitea access token. Read from the environment at runtime (never written to disk) and also available to shell commands as `$FORGEJO_TOKEN`. |
-| `FORGEJO_USER` | No | `git` | Username passed with `FORGEJO_TOKEN` during HTTPS git operations. |
+Only three variables are required. Everything else is optional; expand a group to see it.
+
+| Variable | Description |
+| --- | --- |
+| `PUBLIC_BASE_URL` | Public HTTPS base URL (e.g. `https://latch-mcp.yourdomain.com`). `http://` is only permitted for `localhost`, `127.0.0.1`, or `[::1]`. Used as OAuth issuer and to construct the resource URL (`$PUBLIC_BASE_URL/mcp`). |
+| `ADMIN_PASSPHRASE` | Passphrase for the OAuth login page (minimum 12 characters). |
+| `JWT_SECRET` | HS256 signing key for access and refresh tokens (minimum 32 characters). Rotating this value revokes all active tokens. |
+
+<details>
+<summary><strong>OAuth & security</strong></summary>
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `ADMIN_TOTP_SECRET` | — | Optional Base32 secret (minimum 16 characters) to require a 6-digit RFC 6238 authenticator code on `/authorize` and admin `/revoke`. |
+| `OAUTH_ALLOWED_REDIRECT_HOSTS` | — | Optional comma-separated host allowlist for `/register` and `/authorize` (exact hosts or `*.domain.com` wildcards, e.g. `oauth-redirect.googleusercontent.com,claude.ai,localhost`). Strongly recommended in production. |
+| `OAUTH_DISABLE_REGISTRATION` | `false` | Set to `true` to disable `POST /register` (and omit `registration_endpoint` from metadata) once your client is registered or when using `OAUTH_CLIENT_ID`. |
+| `OAUTH_CLIENT_ID` | — | Pre-configured OAuth client ID (in addition to or instead of dynamic registration). |
+| `OAUTH_CLIENT_SECRET` | — | Secret for the pre-configured client (`client_secret_post` or `client_secret_basic`). Omit for a public client. |
+| `OAUTH_REDIRECT_URIS` | — | Comma-separated redirect URI allowlist for the pre-configured client. Required with `OAUTH_CLIENT_ID`. |
+
+</details>
+
+<details>
+<summary><strong>Network & proxy</strong></summary>
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `CORS_ALLOWED_ORIGINS` | `*` | Optional comma-separated origin allowlist for CORS headers (adds `Vary: Origin` and drops `*`). |
+| `TRUST_PROXY` | `1` | Number of reverse-proxy hops (`0`–`10`) trusted for `req.ip` rate limiting and audit logs (e.g. `1` for Traefik/Coolify, `2` for Cloudflare → Traefik). |
+| `TRUST_CF_CONNECTING_IP` | `false` | Set to `true` **only** when your firewall restricts ports 80/443 strictly to Cloudflare IPs; reads `CF-Connecting-IP` for accurate per-IP rate limiting and audit logs behind Cloudflare. |
+| `PORT` | `8787` | Port the HTTP server listens on. |
+| `HOST` | `0.0.0.0` | Network interface to bind. |
+
+</details>
+
+<details>
+<summary><strong>Paths</strong></summary>
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `WORKSPACE_DIR` | `/home/devagent/workspace` (`~/workspace` locally) | Default working directory and base for relative tool paths. |
+| `STATE_DIR` | `/home/devagent/.latch-mcp` (`~/.latch-mcp` locally) | Directory where dynamically registered OAuth clients are stored. |
+
+</details>
+
+<details>
+<summary><strong>Git (GitHub, Forgejo / Gitea)</strong></summary>
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `GITHUB_TOKEN` / `GH_TOKEN` | — | GitHub personal access token (prefer a fine-grained PAT scoped to specific repos). Authenticates both `git` over HTTPS and the preinstalled `gh` CLI without writing credentials to disk. |
+| `GITHUB_HOST` | `github.com` | Hostname for GitHub Enterprise Server when using `GITHUB_TOKEN` / `GH_TOKEN`. |
+| `GIT_USER_NAME` | — | Sets `git config --global user.name` at container startup. |
+| `GIT_USER_EMAIL` | — | Sets `git config --global user.email` at container startup. |
+| `FORGEJO_URL` | — | Forgejo or Gitea base URL (e.g. `https://git.example.com`). When paired with `FORGEJO_TOKEN`, configures a `git` credential helper for HTTPS remotes on that host. |
+| `FORGEJO_TOKEN` | — | Forgejo/Gitea access token. Read from the environment at runtime (never written to disk) and also available to shell commands as `$FORGEJO_TOKEN`. |
+| `FORGEJO_USER` | `git` | Username passed with `FORGEJO_TOKEN` during HTTPS git operations. |
+
+</details>
 
 ## Using GitHub (and Forgejo / Gitea)
 
@@ -201,9 +289,72 @@ Server-only environment variables (`ADMIN_PASSPHRASE`, `ADMIN_TOTP_SECRET`, `JWT
 3. **Self-hosted Forgejo / Gitea:**
    Set `FORGEJO_URL` and `FORGEJO_TOKEN` (and optionally `FORGEJO_USER`). HTTPS git operations read `$FORGEJO_TOKEN` from the environment without writing it to disk.
 
+## Troubleshooting
+
+Start with the server log. Every OAuth event and tool call is one JSON line:
+
+```sh
+docker logs --tail 100 latch-mcp
+```
+
+<details>
+<summary><strong>The container exits right after start</strong></summary>
+
+The configuration is invalid. The log names the problem, for example `Missing required environment variable JWT_SECRET`, `PUBLIC_BASE_URL must use https://`, `ADMIN_PASSPHRASE must be at least 12 characters`, or `JWT_SECRET must be at least 32 characters`.
+
+</details>
+
+<details>
+<summary><strong>The client signs in, then gets <code>401 invalid_token</code> or loops back to sign-in</strong></summary>
+
+Tokens are bound to `PUBLIC_BASE_URL`: it is the token issuer, and `$PUBLIC_BASE_URL/mcp` is the token audience. Make sure `PUBLIC_BASE_URL` is exactly the public URL that the client uses, with the same scheme and host and no trailing slash. A client that sends a different `resource` value gets `invalid_target: Unknown resource`.
+
+</details>
+
+<details>
+<summary><strong><code>Redirect URI host is not in OAUTH_ALLOWED_REDIRECT_HOSTS</code></strong></summary>
+
+The client uses a redirect host that is not in your allowlist. Add that host (or a `*.domain.com` wildcard) to `OAUTH_ALLOWED_REDIRECT_HOSTS`, redeploy, and connect again. Allow only hosts that you recognize as your client's.
+
+</details>
+
+<details>
+<summary><strong>The client stopped working after a redeploy</strong></summary>
+
+Every `/mcp` request checks that the token's client is still registered. Dynamic registrations are stored in `STATE_DIR` (`/home/devagent/.latch-mcp`). If that directory is not on a persistent volume, a redeploy deletes the registrations and all tokens become invalid. Changing `JWT_SECRET` has the same effect.
+
+To fix it:
+
+1. Mount a volume at `/home/devagent` (see [Persistent Storage](#persistent-storage)).
+2. If `OAUTH_DISABLE_REGISTRATION=true`, set it to `false` and redeploy.
+3. Remove and add the server again in the client, so it registers again.
+4. Set `OAUTH_DISABLE_REGISTRATION=true` again.
+
+</details>
+
+<details>
+<summary><strong><code>Too many failed attempts. Wait 15 minutes</code> on the first try</strong></summary>
+
+Rate limits count requests per client IP. If `TRUST_PROXY` does not match the number of proxy hops, all requests seem to come from your proxy's IP and share one limit. Check the `ip` field in the log. If it shows a proxy address, correct `TRUST_PROXY` (and `TRUST_CF_CONNECTING_IP` behind Cloudflare).
+
+</details>
+
+<details>
+<summary><strong>A command returns <code>timed_out: true</code></strong></summary>
+
+`run_shell` stops a command after 90 s at most. Start long jobs in the background with their output in a file, then read the file in later calls:
+
+```sh
+setsid nohup npm run build > /tmp/build.log 2>&1 &
+tail -n 50 /tmp/build.log
+```
+
+</details>
+
 ## Architecture & OAuth Details
 
-### Endpoints
+<details>
+<summary><strong>Endpoints</strong></summary>
 
 | Method & Path | Purpose |
 | --- | --- |
@@ -217,7 +368,10 @@ Server-only environment variables (`ADMIN_PASSPHRASE`, `ADMIN_TOTP_SECRET`, `JWT
 | `POST /mcp` | Stateless MCP Streamable HTTP endpoint (`Authorization: Bearer <access_token>`). Compresses responses ≥ 1 KB with `br` or `gzip` and logs JSON request audit/timing (`client_id`, `ip`, `method`, `tool`, `ms`, `handler_ms`, `bytes`, `wire_bytes`). |
 | `GET /mcp`, `DELETE /mcp` | Return `405 Method Not Allowed` (after bearer check), as permitted by the MCP spec for stateless servers. |
 
-### Security & token lifecycle
+</details>
+
+<details>
+<summary><strong>Security & token lifecycle</strong></summary>
 
 - **PKCE:** Only `S256` is accepted (`code_verifier` must be 43–128 characters).
 - **Redirect URIs:** Must use `https://`, or `http://` on loopback (`localhost`, `127.0.0.1`, `[::1]`, any port, per RFC 8252). When `OAUTH_ALLOWED_REDIRECT_HOSTS` is set, only matching hosts/wildcards are accepted at registration and authorization. Unknown clients or unregistered redirect URIs render an error page and never redirect.
@@ -228,6 +382,8 @@ Server-only environment variables (`ADMIN_PASSPHRASE`, `ADMIN_TOTP_SECRET`, `JWT
 - **Rate limits:** Failed logins/admin revocations are capped at 10 per IP and 50 globally per 15 minutes. `GET /authorize` requests are capped at 60 per IP and 300 globally per 15 minutes. Failed `/token` attempts are capped at 30 per IP and 150 globally per 15 minutes. Dynamic registrations are capped at 20 per IP and 200 globally per hour (maximum 200 stored dynamic clients).
 - **Audit & timing logs:** Every OAuth event and `/mcp` tool call logs a single structured JSON line with `client_id`, `ip`, `method`, `tool`, latency (`ms` and `handler_ms`), and payload sizes (`bytes`, `wire_bytes`, `encoding`) — never logging secrets, tokens, or file contents.
 
+</details>
+
 ## Local Development
 
 Requires **Node.js 22+**, `ripgrep` (`rg`), and `fd` (`fd` or `fdfind`).
@@ -235,7 +391,7 @@ Requires **Node.js 22+**, `ripgrep` (`rg`), and `fd` (`fd` or `fdfind`).
 ```sh
 npm install
 npm run build   # Compile TypeScript to dist/
-npm test        # Build and run the 19 end-to-end tests in test/verify.test.mjs
+npm test        # Build and run the end-to-end tests in test/verify.test.mjs
 ```
 
 Run the server directly on your machine:

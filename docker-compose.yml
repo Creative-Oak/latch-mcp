@@ -1,0 +1,15 @@
+services:
+  latch-mcp:
+    build: .
+    image: latch-mcp
+    container_name: latch-mcp
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      # Use "127.0.0.1:8787:8787" when the TLS reverse proxy runs on the same host.
+      - "8787:8787"
+    volumes:
+      - latch-mcp-home:/home/devagent
+
+volumes:
+  latch-mcp-home:
