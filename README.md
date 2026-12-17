@@ -15,8 +15,8 @@ Connect cloud or desktop MCP clients (such as Gemini, Claude, or custom agents) 
 - **Eight round-trip-optimized developer tools:** `inspect_workspace`, `batch_read`, `edit_files` (with optional `verify`), `run_shell`, `read_file`, `write_file`, `edit_file`, and `search_workspace`.
 - **Built-in OAuth 2.1 (PKCE S256):** Implements RFC 9728 protected resource metadata, RFC 8414 authorization server metadata, and RFC 7591 dynamic client registration — plus optional static client credentials.
 - **Stateless Streamable HTTP transport:** Every `POST /mcp` request is handled independently without session state, so container restarts and network drops never leave clients with dead sessions.
-- **Ready-to-use Ubuntu 24.04 sandbox:** Preinstalled with Node.js 22 LTS, `git`, `ripgrep`, `fd`, `jq`, `curl`, `build-essential`, `openssh-client`, and `tini`. Server secrets are automatically stripped from tool subprocess environments.
-- **Optional Forgejo / Gitea integration:** Pass a Forgejo/Gitea URL and token to authenticate `git` over HTTPS without writing credentials to disk.
+- **Ready-to-use Ubuntu 24.04 sandbox:** Preinstalled with Node.js 22 LTS, `git`, GitHub CLI (`gh`), `ripgrep`, `fd`, `jq`, `curl`, `build-essential`, `openssh-client`, and `tini`. Server secrets are automatically stripped from tool subprocess environments.
+- **GitHub & Forgejo/Gitea integration:** Pass `GITHUB_TOKEN` (or `GH_TOKEN`) or `FORGEJO_URL` + `FORGEJO_TOKEN` to authenticate `git` over HTTPS and `gh` without writing credentials to disk — or drop SSH keys in `/home/devagent/.ssh`.
 
 ## Quick Start
 
@@ -121,7 +121,7 @@ Server-only environment variables (`ADMIN_PASSPHRASE`, `ADMIN_TOTP_SECRET`, `JWT
 | `ADMIN_PASSPHRASE` | Yes | — | Passphrase for the OAuth login page (minimum 12 characters). |
 | `ADMIN_TOTP_SECRET` | No | — | Optional Base32 secret (minimum 16 characters) to require a 6-digit RFC 6238 authenticator code on `/authorize` and admin `/revoke`. |
 | `JWT_SECRET` | Yes | — | HS256 signing key for access and refresh tokens (minimum 32 characters). Rotating this value revokes all active tokens. |
-| `OAUTH_ALLOWED_REDIRECT_HOSTS` | No | — | Optional comma-separated host allowlist for `/register` and `/authorize` (exact hosts or `*.domain.com` wildcards, e.g. `*.google.com,claude.ai,localhost`). Strongly recommended in production. |
+| `OAUTH_ALLOWED_REDIRECT_HOSTS` | No | — | Optional comma-separated host allowlist for `/register` and `/authorize` (exact hosts or `*.domain.com` wildcards, e.g. `oauth-redirect.googleusercontent.com,claude.ai,localhost`). Strongly recommended in production. |
 | `OAUTH_DISABLE_REGISTRATION` | No | `false` | Set to `true` to disable `POST /register` (and omit `registration_endpoint` from metadata) once your client is registered or when using `OAUTH_CLIENT_ID`. |
 | `CORS_ALLOWED_ORIGINS` | No | `*` | Optional comma-separated origin allowlist for CORS headers. |
 | `OAUTH_CLIENT_ID` | No | — | Pre-configured OAuth client ID (in addition to or instead of dynamic registration). |
@@ -131,9 +131,27 @@ Server-only environment variables (`ADMIN_PASSPHRASE`, `ADMIN_TOTP_SECRET`, `JWT
 | `HOST` | No | `0.0.0.0` | Network interface to bind. |
 | `WORKSPACE_DIR` | No | `/home/devagent/workspace` (`~/workspace` locally) | Default working directory and base for relative tool paths. |
 | `STATE_DIR` | No | `/home/devagent/.latch-mcp` (`~/.latch-mcp` locally) | Directory where dynamically registered OAuth clients are stored. |
+| `GITHUB_TOKEN` / `GH_TOKEN` | No | — | GitHub personal access token (prefer a fine-grained PAT scoped to specific repos). Authenticates both `git` over HTTPS and the preinstalled `gh` CLI without writing credentials to disk. |
+| `GITHUB_HOST` | No | `github.com` | Hostname for GitHub Enterprise Server when using `GITHUB_TOKEN` / `GH_TOKEN`. |
+| `GIT_USER_NAME` | No | — | Sets `git config --global user.name` at container startup. |
+| `GIT_USER_EMAIL` | No | — | Sets `git config --global user.email` at container startup. |
 | `FORGEJO_URL` | No | — | Forgejo or Gitea base URL (e.g. `https://git.example.com`). When paired with `FORGEJO_TOKEN`, configures a `git` credential helper for HTTPS remotes on that host. |
 | `FORGEJO_TOKEN` | No | — | Forgejo/Gitea access token. Read from the environment at runtime (never written to disk) and also available to shell commands as `$FORGEJO_TOKEN`. |
 | `FORGEJO_USER` | No | `git` | Username passed with `FORGEJO_TOKEN` during HTTPS git operations. |
+
+## Using GitHub (and Forgejo / Gitea)
+
+`latch-mcp` supports three ways to work with GitHub repositories inside the container:
+
+1. **Fine-grained Personal Access Token (recommended for HTTPS + `gh` CLI):**
+   Set `GITHUB_TOKEN` (or `GH_TOKEN`) as a secret environment variable, optionally along with `GIT_USER_NAME` and `GIT_USER_EMAIL`.
+   - On startup, the entrypoint configures an environment-backed `git` credential helper for `https://github.com` (or `GITHUB_HOST` for GitHub Enterprise) — **the token is never written to `~/.gitconfig` or disk**.
+   - The preinstalled GitHub CLI (`gh`) reads `GITHUB_TOKEN` / `GH_TOKEN` automatically, so the agent can run `gh repo clone`, `gh pr create`, `gh pr checks`, `gh issue list`, and `gh api` immediately.
+   - Scope the token as a **fine-grained PAT** limited only to the repositories you want the agent to access (with **Contents** and **Pull requests** read/write as needed), since shell commands inside the container can read `$GITHUB_TOKEN`.
+2. **SSH keys / deploy keys:**
+   Mount `/home/devagent` on a persistent volume and place a dedicated SSH key (or repo-scoped GitHub deploy key) in `/home/devagent/.ssh`. `openssh-client` is preinstalled.
+3. **Self-hosted Forgejo / Gitea:**
+   Set `FORGEJO_URL` and `FORGEJO_TOKEN` (and optionally `FORGEJO_USER`). HTTPS git operations read `$FORGEJO_TOKEN` from the environment without writing it to disk.
 
 ## Architecture & OAuth Details
 
