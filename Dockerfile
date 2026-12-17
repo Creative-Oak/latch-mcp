@@ -36,7 +36,8 @@ RUN userdel -r ubuntu 2>/dev/null || true \
  && chown -R devagent:devagent /home/devagent
 
 # Shared caches, so git worktrees do not each build their own copy.
-ENV CARGO_TARGET_DIR=/home/devagent/.cache/cargo-target \
+ENV PATH=/home/devagent/.local/bin:/home/devagent/.cargo/bin:/home/devagent/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    CARGO_TARGET_DIR=/home/devagent/.cache/cargo-target \
     GOCACHE=/home/devagent/.cache/go-build \
     npm_config_cache=/home/devagent/.cache/npm \
     WORKSPACE_DIR=/home/devagent/workspace \

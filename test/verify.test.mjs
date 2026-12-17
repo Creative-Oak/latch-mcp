@@ -372,4 +372,37 @@ describe("latch-mcp", () => {
     const grep = await callTool(t, "search_workspace", { mode: "grep", pattern: "GAM+A" });
     assert.match(grep.text, /src\/demo\.txt:3:GAMMA/);
   });
+
+  test("POST /mcp compresses large responses (br and gzip) and handles concurrent calls", async () => {
+    const t = tokens.access_token;
+    await callTool(t, "write_file", { path: "compressible.txt", content: "hello latch-mcp performance\n".repeat(200) });
+
+    for (const enc of ["br", "gzip"]) {
+      const res = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${t}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "accept-encoding": enc,
+          "mcp-protocol-version": "2025-06-18",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "read_file", arguments: { path: "compressible.txt" } } }),
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("content-encoding"), enc);
+      assert.match(res.headers.get("vary") ?? "", /Accept-Encoding/i);
+      const body = await res.json();
+      assert.match(body.result.content[0].text, /hello latch-mcp performance/);
+    }
+
+    const parallel = await Promise.all(
+      Array.from({ length: 8 }, () => callTool(t, "read_file", { path: "compressible.txt", start_line: 1, end_line: 5 })),
+    );
+    assert.equal(parallel.length, 8);
+    for (const r of parallel) {
+      assert.equal(r.isError, false);
+      assert.match(r.text, /1\thello latch-mcp performance/);
+    }
+  });
 });

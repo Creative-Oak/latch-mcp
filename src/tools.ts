@@ -93,6 +93,9 @@ function which(...candidates: string[]): string | undefined {
   return undefined;
 }
 
+const FD_BIN = which("fdfind", "fd");
+const RG_BIN = which("rg");
+
 // ---------- process runner ----------
 
 interface RunResult {
@@ -251,243 +254,246 @@ function lineOf(content: string, index: number): number {
 
 // ---------- registration ----------
 
-export function registerTools(server: McpServer, opts: ToolOptions): void {
+/** Pre-builds schemas and handlers once per app instance so per-request registration is cheap. */
+export function createToolRegistrar(opts: ToolOptions): (server: McpServer) => void {
   const resolvePath = (p: string) => path.resolve(opts.workspaceDir, p);
-  const fdBin = which("fdfind", "fd");
-  const rgBin = which("rg");
 
-  // 1. run_shell
-  server.registerTool(
-    "run_shell",
-    {
-      title: "Run shell command",
-      description:
-        "Run a command with `/bin/bash -lc` as the container user (passwordless sudo is available). " +
-        `Default cwd is ${opts.workspaceDir}. Returns exit_code, stdout and stderr; ` +
-        "combined output is truncated to ~32 KB (head and tail kept).",
-      inputSchema: {
-        command: z.string().min(1).describe("Bash command to run"),
-        cwd: z.string().optional().describe(`Working directory (absolute, or relative to ${opts.workspaceDir})`),
-        timeout_ms: z
-          .number()
-          .int()
-          .positive()
-          .max(MAX_TIMEOUT_MS)
-          .optional()
-          .describe(`Timeout in ms (default ${DEFAULT_TIMEOUT_MS}, max ${MAX_TIMEOUT_MS})`),
-      },
-      annotations: { destructiveHint: true, openWorldHint: true },
+  const runShellConfig = {
+    title: "Run shell command",
+    description:
+      "Run a command with `/bin/bash -c` as the container user (passwordless sudo is available). " +
+      `Default cwd is ${opts.workspaceDir}. Returns exit_code, stdout and stderr; ` +
+      "combined output is truncated to ~32 KB (head and tail kept).",
+    inputSchema: {
+      command: z.string().min(1).describe("Bash command to run"),
+      cwd: z.string().optional().describe(`Working directory (absolute, or relative to ${opts.workspaceDir})`),
+      timeout_ms: z
+        .number()
+        .int()
+        .positive()
+        .max(MAX_TIMEOUT_MS)
+        .optional()
+        .describe(`Timeout in ms (default ${DEFAULT_TIMEOUT_MS}, max ${MAX_TIMEOUT_MS})`),
     },
-    async ({ command, cwd, timeout_ms }) => {
-      try {
-        const dir = resolvePath(cwd ?? ".");
-        const timeoutMs = Math.min(timeout_ms ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
-        const r = await runProcess("/bin/bash", ["-lc", command], { cwd: dir, timeoutMs });
-        const [outBudget, errBudget] = splitBudget(r.stdout.total, r.stderr.total, OUTPUT_LIMIT);
-        const exit = r.exitCode ?? (r.signal ? `null (signal ${r.signal})` : "null");
-        const header = r.timedOut ? `timed_out: true (after ${timeoutMs} ms)\n` : "";
+    annotations: { destructiveHint: true, openWorldHint: true },
+  };
+  const runShellHandler = async ({ command, cwd, timeout_ms }: { command: string; cwd?: string; timeout_ms?: number }) => {
+    try {
+      const dir = resolvePath(cwd ?? ".");
+      const timeoutMs = Math.min(timeout_ms ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
+      const r = await runProcess("/bin/bash", ["-c", command], { cwd: dir, timeoutMs });
+      const [outBudget, errBudget] = splitBudget(r.stdout.total, r.stderr.total, OUTPUT_LIMIT);
+      const exit = r.exitCode ?? (r.signal ? `null (signal ${r.signal})` : "null");
+      const header = r.timedOut ? `timed_out: true (after ${timeoutMs} ms)\n` : "";
+      return text(
+        `${header}exit_code: ${exit}\n--- stdout ---\n${r.stdout.render(outBudget)}\n--- stderr ---\n${r.stderr.render(errBudget)}`,
+        r.timedOut,
+      );
+    } catch (err) {
+      return errorResult(err);
+    }
+  };
+
+  const readFileConfig = {
+    title: "Read file",
+    description:
+      "Read a text file with 1-based line numbers. Use start_line/end_line (inclusive) for large files. " +
+      "Output is capped at ~64 KB; the response says where to continue.",
+    inputSchema: {
+      path: z.string().min(1).describe(`File path (absolute, or relative to ${opts.workspaceDir})`),
+      start_line: z.number().int().min(1).optional().describe("First line to return (1-based, default 1)"),
+      end_line: z.number().int().min(1).optional().describe("Last line to return (inclusive, default end of file)"),
+    },
+    annotations: { readOnlyHint: true },
+  };
+  const readFileHandler = async ({ path: p, start_line, end_line }: { path: string; start_line?: number; end_line?: number }) => {
+    try {
+      const file = resolvePath(p);
+      const buf = await fs.readFile(file);
+      if (buf.subarray(0, 8192).includes(0)) return text(`Error: ${file} looks like a binary file`, true);
+      const lines = buf.toString("utf8").split("\n");
+      if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+      const total = lines.length;
+      const start = start_line ?? 1;
+      const end = Math.min(end_line ?? total, total);
+      if (start > total && total > 0) return text(`Error: start_line ${start} is past the end of the file (${total} lines)`, true);
+      if (end < start) return text(`Error: end_line ${end} is before start_line ${start}`, true);
+      const width = String(end).length;
+      const out: string[] = [];
+      let size = 0;
+      let last = start - 1;
+      for (let i = start; i <= end; i++) {
+        let row = `${String(i).padStart(width)}\t${lines[i - 1] ?? ""}`;
+        if (size + row.length + 1 > READ_FILE_LIMIT && out.length > 0) break;
+        if (row.length > READ_FILE_LIMIT) row = `${row.slice(0, READ_FILE_LIMIT)} [... line ${i} truncated: ${row.length} chars]`;
+        out.push(row);
+        size += row.length + 1;
+        last = i;
+      }
+      let footer = `\n[${file}: lines ${start}-${last} of ${total}]`;
+      if (last < end) footer += ` Output truncated; continue with start_line=${last + 1}.`;
+      return text(out.join("\n") + footer);
+    } catch (err) {
+      return errorResult(err);
+    }
+  };
+
+  const writeFileConfig = {
+    title: "Write file",
+    description: "Create or overwrite a file atomically. Parent directories are created as needed.",
+    inputSchema: {
+      path: z.string().min(1).describe(`File path (absolute, or relative to ${opts.workspaceDir})`),
+      content: z.string().describe("Full file content"),
+    },
+    annotations: { destructiveHint: true, idempotentHint: true },
+  };
+  const writeFileHandler = async ({ path: p, content }: { path: string; content: string }) => {
+    try {
+      const file = resolvePath(p);
+      await atomicWrite(file, content);
+      return text(`Wrote ${Buffer.byteLength(content, "utf8")} bytes to ${file}`);
+    } catch (err) {
+      return errorResult(err);
+    }
+  };
+
+  const editFileConfig = {
+    title: "Edit file",
+    description:
+      "Replace one exact occurrence of old_str with new_str. Fails if old_str is not found or matches more than once; " +
+      "add surrounding context to make it unique.",
+    inputSchema: {
+      path: z.string().min(1).describe(`File path (absolute, or relative to ${opts.workspaceDir})`),
+      old_str: z.string().min(1).describe("Exact text to replace (must occur exactly once)"),
+      new_str: z.string().describe("Replacement text"),
+    },
+    annotations: { destructiveHint: true },
+  };
+  const editFileHandler = async ({ path: p, old_str, new_str }: { path: string; old_str: string; new_str: string }) => {
+    try {
+      const file = resolvePath(p);
+      const content = await fs.readFile(file, "utf8");
+      const first = content.indexOf(old_str);
+      if (first < 0) return text(`Error: old_str not found in ${file}`, true);
+      const positions = [first];
+      for (let i = content.indexOf(old_str, first + 1); i >= 0; i = content.indexOf(old_str, i + 1)) {
+        positions.push(i);
+        if (positions.length >= 20) break;
+      }
+      if (positions.length > 1) {
+        const lines = positions.map((i) => lineOf(content, i)).join(", ");
         return text(
-          `${header}exit_code: ${exit}\n--- stdout ---\n${r.stdout.render(outBudget)}\n--- stderr ---\n${r.stderr.render(errBudget)}`,
-          r.timedOut,
+          `Error: old_str matches ${positions.length}${positions.length >= 20 ? "+" : ""} locations in ${file} (lines ${lines}). ` +
+            "Include more surrounding context so it matches exactly once.",
+          true,
         );
-      } catch (err) {
-        return errorResult(err);
       }
-    },
-  );
+      const updated = content.slice(0, first) + new_str + content.slice(first + old_str.length);
+      await atomicWrite(file, updated);
+      return text(`Edited ${file} at line ${lineOf(content, first)}`);
+    } catch (err) {
+      return errorResult(err);
+    }
+  };
 
-  // 2. read_file
-  server.registerTool(
-    "read_file",
-    {
-      title: "Read file",
-      description:
-        "Read a text file with 1-based line numbers. Use start_line/end_line (inclusive) for large files. " +
-        "Output is capped at ~64 KB; the response says where to continue.",
-      inputSchema: {
-        path: z.string().min(1).describe(`File path (absolute, or relative to ${opts.workspaceDir})`),
-        start_line: z.number().int().min(1).optional().describe("First line to return (1-based, default 1)"),
-        end_line: z.number().int().min(1).optional().describe("Last line to return (inclusive, default end of file)"),
-      },
-      annotations: { readOnlyHint: true },
+  const searchWorkspaceConfig = {
+    title: "Search workspace",
+    description:
+      "mode=files: list files (respects .gitignore); `pattern` is a regex on file names, `glob` a glob on paths relative to `path`. " +
+      `mode=grep: search file contents with ripgrep; \`pattern\` is a regex, \`glob\` filters files. Capped at ${MAX_GREP_MATCHES} matches.`,
+    inputSchema: {
+      mode: z.enum(["files", "grep"]).describe("files = list files, grep = search contents"),
+      path: z.string().optional().describe(`Directory to search (default ${opts.workspaceDir})`),
+      pattern: z.string().optional().describe("Regex (required for grep; optional file-name filter for files)"),
+      max_depth: z.number().int().min(1).max(100).optional().describe("Max directory depth"),
+      glob: z.string().optional().describe("Glob filter, e.g. '*.ts' or 'src/**/*.py'"),
     },
-    async ({ path: p, start_line, end_line }) => {
-      try {
-        const file = resolvePath(p);
-        const buf = await fs.readFile(file);
-        if (buf.subarray(0, 8192).includes(0)) return text(`Error: ${file} looks like a binary file`, true);
-        const lines = buf.toString("utf8").split("\n");
-        if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
-        const total = lines.length;
-        const start = start_line ?? 1;
-        const end = Math.min(end_line ?? total, total);
-        if (start > total && total > 0) return text(`Error: start_line ${start} is past the end of the file (${total} lines)`, true);
-        if (end < start) return text(`Error: end_line ${end} is before start_line ${start}`, true);
-        const width = String(end).length;
-        const out: string[] = [];
-        let size = 0;
-        let last = start - 1;
-        for (let i = start; i <= end; i++) {
-          let row = `${String(i).padStart(width)}\t${lines[i - 1] ?? ""}`;
-          if (size + row.length + 1 > READ_FILE_LIMIT && out.length > 0) break;
-          if (row.length > READ_FILE_LIMIT) row = `${row.slice(0, READ_FILE_LIMIT)} [... line ${i} truncated: ${row.length} chars]`;
-          out.push(row);
-          size += row.length + 1;
-          last = i;
-        }
-        let footer = `\n[${file}: lines ${start}-${last} of ${total}]`;
-        if (last < end) footer += ` Output truncated; continue with start_line=${last + 1}.`;
-        return text(out.join("\n") + footer);
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
-  );
+    annotations: { readOnlyHint: true },
+  };
+  const searchWorkspaceHandler = async ({
+    mode,
+    path: p,
+    pattern,
+    max_depth,
+    glob,
+  }: {
+    mode: "files" | "grep";
+    path?: string;
+    pattern?: string;
+    max_depth?: number;
+    glob?: string;
+  }) => {
+    try {
+      const dir = resolvePath(p ?? ".");
+      await fs.access(dir);
+      const timeoutNote = "[search timed out after 30 s; results are incomplete — narrow the path, glob or pattern]";
 
-  // 3. write_file
-  server.registerTool(
-    "write_file",
-    {
-      title: "Write file",
-      description: "Create or overwrite a file atomically. Parent directories are created as needed.",
-      inputSchema: {
-        path: z.string().min(1).describe(`File path (absolute, or relative to ${opts.workspaceDir})`),
-        content: z.string().describe("Full file content"),
-      },
-      annotations: { destructiveHint: true, idempotentHint: true },
-    },
-    async ({ path: p, content }) => {
-      try {
-        const file = resolvePath(p);
-        await atomicWrite(file, content);
-        return text(`Wrote ${Buffer.byteLength(content, "utf8")} bytes to ${file}`);
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
-  );
-
-  // 4. edit_file
-  server.registerTool(
-    "edit_file",
-    {
-      title: "Edit file",
-      description:
-        "Replace one exact occurrence of old_str with new_str. Fails if old_str is not found or matches more than once; " +
-        "add surrounding context to make it unique.",
-      inputSchema: {
-        path: z.string().min(1).describe(`File path (absolute, or relative to ${opts.workspaceDir})`),
-        old_str: z.string().min(1).describe("Exact text to replace (must occur exactly once)"),
-        new_str: z.string().describe("Replacement text"),
-      },
-      annotations: { destructiveHint: true },
-    },
-    async ({ path: p, old_str, new_str }) => {
-      try {
-        const file = resolvePath(p);
-        const content = await fs.readFile(file, "utf8");
-        const first = content.indexOf(old_str);
-        if (first < 0) return text(`Error: old_str not found in ${file}`, true);
-        const positions = [first];
-        for (let i = content.indexOf(old_str, first + 1); i >= 0; i = content.indexOf(old_str, i + 1)) {
-          positions.push(i);
-          if (positions.length >= 20) break;
-        }
-        if (positions.length > 1) {
-          const lines = positions.map((i) => lineOf(content, i)).join(", ");
-          return text(
-            `Error: old_str matches ${positions.length}${positions.length >= 20 ? "+" : ""} locations in ${file} (lines ${lines}). ` +
-              "Include more surrounding context so it matches exactly once.",
-            true,
-          );
-        }
-        const updated = content.slice(0, first) + new_str + content.slice(first + old_str.length);
-        await atomicWrite(file, updated);
-        return text(`Edited ${file} at line ${lineOf(content, first)}`);
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
-  );
-
-  // 5. search_workspace
-  server.registerTool(
-    "search_workspace",
-    {
-      title: "Search workspace",
-      description:
-        "mode=files: list files (respects .gitignore); `pattern` is a regex on file names, `glob` a glob on paths relative to `path`. " +
-        `mode=grep: search file contents with ripgrep; \`pattern\` is a regex, \`glob\` filters files. Capped at ${MAX_GREP_MATCHES} matches.`,
-      inputSchema: {
-        mode: z.enum(["files", "grep"]).describe("files = list files, grep = search contents"),
-        path: z.string().optional().describe(`Directory to search (default ${opts.workspaceDir})`),
-        pattern: z.string().optional().describe("Regex (required for grep; optional file-name filter for files)"),
-        max_depth: z.number().int().min(1).max(100).optional().describe("Max directory depth"),
-        glob: z.string().optional().describe("Glob filter, e.g. '*.ts' or 'src/**/*.py'"),
-      },
-      annotations: { readOnlyHint: true },
-    },
-    async ({ mode, path: p, pattern, max_depth, glob }) => {
-      try {
-        const dir = resolvePath(p ?? ".");
-        await fs.access(dir);
-        const timeoutNote = "[search timed out after 30 s; results are incomplete — narrow the path, glob or pattern]";
-
-        if (mode === "files") {
-          const pathGlob = !!glob && glob.includes("/");
-          let bin: string;
-          let args: string[];
-          let nameRe: RegExp | undefined;
-          if (rgBin && (!fdBin || pathGlob)) {
-            // rg matches globs against paths relative to the search root, so path globs like src/**/*.ts work.
-            bin = rgBin;
-            args = ["--files", "--hidden", "-g", "!.git", "--color", "never"];
-            if (max_depth) args.push("--max-depth", String(max_depth));
-            if (glob) args.push("-g", glob);
-            args.push("--", ".");
+      if (mode === "files") {
+        const pathGlob = !!glob && glob.includes("/");
+        let bin: string;
+        let args: string[];
+        let nameRe: RegExp | undefined;
+        if (RG_BIN && (!FD_BIN || pathGlob)) {
+          // rg matches globs against paths relative to the search root, so path globs like src/**/*.ts work.
+          bin = RG_BIN;
+          args = ["--files", "--hidden", "-g", "!.git", "--color", "never"];
+          if (max_depth) args.push("--max-depth", String(max_depth));
+          if (glob) args.push("-g", glob);
+          args.push("--", ".");
+          if (pattern) nameRe = new RegExp(pattern);
+        } else if (FD_BIN) {
+          bin = FD_BIN;
+          args = ["--type", "f", "--hidden", "--exclude", ".git", "--color", "never"];
+          if (max_depth) args.push("--max-depth", String(max_depth));
+          if (glob) {
+            // fd takes one pattern: the glob goes to fd and the regex is applied to names below.
+            if (pathGlob) args.push("--full-path", "--glob", "--", `**/${glob.replace(/^\/+/, "")}`, ".");
+            else args.push("--glob", "--", glob, ".");
             if (pattern) nameRe = new RegExp(pattern);
-          } else if (fdBin) {
-            bin = fdBin;
-            args = ["--type", "f", "--hidden", "--exclude", ".git", "--color", "never"];
-            if (max_depth) args.push("--max-depth", String(max_depth));
-            if (glob) {
-              // fd takes one pattern: the glob goes to fd and the regex is applied to names below.
-              if (pathGlob) args.push("--full-path", "--glob", "--", `**/${glob.replace(/^\/+/, "")}`, ".");
-              else args.push("--glob", "--", glob, ".");
-              if (pattern) nameRe = new RegExp(pattern);
-            } else {
-              args.push("--", pattern || ".", ".");
-            }
           } else {
-            return text("Error: neither fd/fdfind nor rg is installed", true);
+            args.push("--", pattern || ".", ".");
           }
-          const { lines, capped, result: r } = await collectLines(bin, args, dir, MAX_FILE_RESULTS, (line) =>
-            !nameRe || nameRe.test(path.basename(line)),
-          );
-          if (r.timedOut) return text((lines.length ? lines.join("\n") + "\n" : "") + timeoutNote, true);
-          if (r.exitCode !== 0 && !capped && lines.length === 0 && r.stderr.total > 0) {
-            return text(`Error: ${r.stderr.render(4096)}`, true);
-          }
-          const note = capped ? `\n[capped at ${MAX_FILE_RESULTS} files; narrow the search]` : `\n[${lines.length} files under ${dir}]`;
-          return text((lines.length ? lines.join("\n") : "(no files found)") + note);
+        } else {
+          return text("Error: neither fd/fdfind nor rg is installed", true);
         }
-
-        // grep
-        if (!pattern) return text("Error: pattern is required for mode=grep", true);
-        if (!rgBin) return text("Error: ripgrep (rg) is not installed", true);
-        const args = ["--line-number", "--no-heading", "--with-filename", "--color", "never", "--hidden", "-g", "!.git", "--max-columns", "400", "--max-columns-preview"];
-        if (max_depth) args.push("--max-depth", String(max_depth));
-        if (glob) args.push("-g", glob);
-        args.push("-e", pattern, "--", ".");
-        const { lines: matches, capped, result: r } = await collectLines(rgBin, args, dir, MAX_GREP_MATCHES);
-        if (r.timedOut) return text((matches.length ? matches.join("\n") + "\n" : "") + timeoutNote, true);
-        if (r.exitCode === 2 && matches.length === 0) return text(`Error: ${r.stderr.render(4096)}`, true);
-        if (matches.length === 0) return text(`(no matches for /${pattern}/ under ${dir})`);
-        const note = capped ? `\n[capped at ${MAX_GREP_MATCHES} matches; narrow the search]` : `\n[${matches.length} matches under ${dir}]`;
-        return text(matches.join("\n") + note);
-      } catch (err) {
-        return errorResult(err);
+        const { lines, capped, result: r } = await collectLines(bin, args, dir, MAX_FILE_RESULTS, (line) =>
+          !nameRe || nameRe.test(path.basename(line)),
+        );
+        if (r.timedOut) return text((lines.length ? lines.join("\n") + "\n" : "") + timeoutNote, true);
+        if (r.exitCode !== 0 && !capped && lines.length === 0 && r.stderr.total > 0) {
+          return text(`Error: ${r.stderr.render(4096)}`, true);
+        }
+        const note = capped ? `\n[capped at ${MAX_FILE_RESULTS} files; narrow the search]` : `\n[${lines.length} files under ${dir}]`;
+        return text((lines.length ? lines.join("\n") : "(no files found)") + note);
       }
-    },
-  );
+
+      // grep
+      if (!pattern) return text("Error: pattern is required for mode=grep", true);
+      if (!RG_BIN) return text("Error: ripgrep (rg) is not installed", true);
+      const args = ["--line-number", "--no-heading", "--with-filename", "--color", "never", "--hidden", "-g", "!.git", "--max-columns", "400", "--max-columns-preview"];
+      if (max_depth) args.push("--max-depth", String(max_depth));
+      if (glob) args.push("-g", glob);
+      args.push("-e", pattern, "--", ".");
+      const { lines: matches, capped, result: r } = await collectLines(RG_BIN, args, dir, MAX_GREP_MATCHES);
+      if (r.timedOut) return text((matches.length ? matches.join("\n") + "\n" : "") + timeoutNote, true);
+      if (r.exitCode === 2 && matches.length === 0) return text(`Error: ${r.stderr.render(4096)}`, true);
+      if (matches.length === 0) return text(`(no matches for /${pattern}/ under ${dir})`);
+      const note = capped ? `\n[capped at ${MAX_GREP_MATCHES} matches; narrow the search]` : `\n[${matches.length} matches under ${dir}]`;
+      return text(matches.join("\n") + note);
+    } catch (err) {
+      return errorResult(err);
+    }
+  };
+
+  return (server: McpServer) => {
+    server.registerTool("run_shell", runShellConfig, runShellHandler);
+    server.registerTool("read_file", readFileConfig, readFileHandler);
+    server.registerTool("write_file", writeFileConfig, writeFileHandler);
+    server.registerTool("edit_file", editFileConfig, editFileHandler);
+    server.registerTool("search_workspace", searchWorkspaceConfig, searchWorkspaceHandler);
+  };
+}
+
+export function registerTools(server: McpServer, opts: ToolOptions): void {
+  createToolRegistrar(opts)(server);
 }

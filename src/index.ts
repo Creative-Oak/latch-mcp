@@ -13,6 +13,10 @@ const app = createApp(config);
 const server = app.listen(config.port, config.host, () => {
   console.log(`[latch-mcp] listening on http://${config.host}:${config.port} (public: ${config.publicBaseUrl}/mcp)`);
 });
+// Stay above typical reverse-proxy idle timeouts (60 s) so upstream keep-alive sockets stay warm.
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
+server.requestTimeout = 135_000;
 
 const shutdown = (signal: string) => {
   console.log(`[latch-mcp] ${signal} received, shutting down`);

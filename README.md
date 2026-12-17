@@ -102,7 +102,7 @@ All relative paths resolve against `WORKSPACE_DIR` (default `/home/devagent/work
 
 | Tool | Parameters | Behavior |
 | --- | --- | --- |
-| `run_shell` | `command`, `cwd?`, `timeout_ms?` | Executes `/bin/bash -lc "<command>"` as `devagent` (passwordless `sudo` available). Default timeout 60 s, max 120 s. Returns `exit_code`, `stdout`, and `stderr` with combined output truncated to ~32 KB (head and tail preserved). Kills the full process group (including `sudo` children) on timeout. |
+| `run_shell` | `command`, `cwd?`, `timeout_ms?` | Executes `/bin/bash -c "<command>"` as `devagent` (passwordless `sudo` available). Default timeout 60 s, max 120 s. Returns `exit_code`, `stdout`, and `stderr` with combined output truncated to ~32 KB (head and tail preserved). Kills the full process group (including `sudo` children) on timeout. |
 | `read_file` | `path`, `start_line?`, `end_line?` | Reads a UTF-8 text file with 1-based line numbers. Rejects binary files. Output is capped at ~64 KB and includes the next `start_line` to continue reading. |
 | `write_file` | `path`, `content` | Creates parent directories as needed and writes atomically (temporary file + rename), preserving the permissions of existing files. |
 | `edit_file` | `path`, `old_str`, `new_str` | Replaces a single exact occurrence of `old_str`. Fails (and lists matching line numbers) if `old_str` appears 0 times or more than once. |
@@ -140,7 +140,7 @@ Server-only environment variables (`ADMIN_PASSPHRASE`, `JWT_SECRET`, `OAUTH_CLIE
 | `POST /register` | RFC 7591 dynamic client registration. |
 | `GET /authorize`, `POST /authorize` | Passphrase consent page; issues single-use authorization codes (60 s TTL). |
 | `POST /token` | Exchanges `authorization_code` (PKCE S256) or `refresh_token` grants for HS256 JWTs. |
-| `POST /mcp` | Stateless MCP Streamable HTTP endpoint (`Authorization: Bearer <access_token>`). |
+| `POST /mcp` | Stateless MCP Streamable HTTP endpoint (`Authorization: Bearer <access_token>`). Compresses responses ≥ 1 KB with `br` or `gzip` and logs JSON request timing (`method`, `tool`, `ms`, `bytes`, `wire_bytes`). |
 | `GET /mcp`, `DELETE /mcp` | Return `405 Method Not Allowed` (after bearer check), as permitted by the MCP spec for stateless servers. |
 
 ### Security & token lifecycle
